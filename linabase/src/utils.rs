@@ -1,5 +1,4 @@
 use blake3::Hasher;
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rayon::{
     ThreadPool, ThreadPoolBuilder,
     iter::{IntoParallelRefIterator, ParallelIterator},
@@ -9,9 +8,8 @@ use std::{
     borrow::Cow,
     error::Error,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    ptr,
     sync::Arc,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -24,6 +22,30 @@ const BUFFER_SIZE: usize = 0x80000;
 /// fraction of the input. Guards against spending CPU (and per-block headers)
 /// on already-compressed payloads such as JPEG/MP4/zip.
 const COMPRESS_SKIP_RATIO: f64 = 0.95;
+
+/// Per-block codec id stored in the block header.
+const BLOCK_FLAG_RAW: u8 = 0;
+const BLOCK_FLAG_ZSTD: u8 = 2;
+
+/// First byte of a compressed object: blocks follow as
+/// `flag(1) + len(u32 LE) + data`.
+pub(crate) const FORMAT_MARKER: u8 = 0xFF;
+
+/// zstd level 1: much faster than gzip at a similar or better ratio.
+const ZSTD_LEVEL: i32 = 1;
+
+/// Block size in bytes. Large blocks improve ratio and cut per-block overhead;
+/// bounds are chosen to keep per-block memory reasonable.
+fn block_size_from_env() -> usize {
+    const DEFAULT: usize = 1024 * 1024;
+    const MIN: usize = 64 * 1024;
+    const MAX: usize = 8 * 1024 * 1024;
+    std::env::var("LINASTORE_BLOCK_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(MIN, MAX))
+        .unwrap_or(DEFAULT)
+}
 
 pub fn get_hash256_from_file<P: AsRef<Path>>(file_path: P) -> Result<String, BoxError> {
     let mut hasher = Hasher::new();
@@ -144,7 +166,7 @@ impl BlockManager {
         };
 
         BlockManager {
-            chunk_size: 0x10000 - 0x400, // 63KiB for optimal compression
+            chunk_size: block_size_from_env(),
             thread_pool,
             multi_thread_threshold: 1024 * 1024, // 1MB threshold for multi-threading
             max_threads,
@@ -164,34 +186,26 @@ impl BlockManager {
     }
 
     pub fn compress_all(&self, input: &[u8]) -> Result<Vec<u8>, BoxError> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+
         // Determine thread count based on input size
         let thread_count = self.determine_thread_count(input.len());
 
         let compress_chunk = |chunk: &[u8]| -> Result<Vec<u8>, BoxError> {
-            let compressed_chunk = self.__encode(chunk)?;
+            let compressed_chunk = self.encode(chunk)?;
             let raw_len = chunk.len();
-            let compressed_chunk_len = compressed_chunk.len();
 
             // Build chunk result with header
-            let mut chunk_result = Vec::with_capacity(compressed_chunk_len + 3);
-            if compressed_chunk_len > raw_len {
-                // Add uncompressed flag
-                chunk_result.push(0);
-                chunk_result.extend_from_slice(&(raw_len as u16).to_le_bytes());
+            let mut chunk_result = Vec::with_capacity(compressed_chunk.len() + 5);
+            if compressed_chunk.len() > raw_len {
+                chunk_result.push(BLOCK_FLAG_RAW);
+                chunk_result.extend_from_slice(&(raw_len as u32).to_le_bytes());
                 chunk_result.extend_from_slice(chunk);
             } else {
-                if compressed_chunk_len > 0x10000 {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "Compressed chunk length is greater than 64KiB: {:x}",
-                            compressed_chunk_len
-                        ),
-                    )));
-                }
-                // Add compressed flag
-                chunk_result.push(1);
-                chunk_result.extend_from_slice(&(compressed_chunk.len() as u16).to_le_bytes());
+                chunk_result.push(BLOCK_FLAG_ZSTD);
+                chunk_result.extend_from_slice(&(compressed_chunk.len() as u32).to_le_bytes());
                 chunk_result.extend_from_slice(&compressed_chunk);
             }
             Ok(chunk_result)
@@ -209,30 +223,11 @@ impl BlockManager {
         };
 
         let total_len: usize = compressed_chunks.iter().map(|c| c.len()).sum();
-        let mut result: Vec<u8> = Vec::with_capacity(total_len);
-        // SAFETY: we set the length to the total output size and then
-        // fully initialize it by copying each chunk into the buffer.
-        unsafe {
-            result.set_len(total_len);
-        }
-        let mut offset = 0usize;
+        let mut result: Vec<u8> = Vec::with_capacity(total_len + 1);
+        result.push(FORMAT_MARKER);
         for chunk_data in compressed_chunks {
-            let len = chunk_data.len();
-            if len == 0 {
-                continue;
-            }
-            // SAFETY: `offset + len` is always within `total_len`, and
-            // the source slice is valid for `len` bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    chunk_data.as_ptr(),
-                    result.as_mut_ptr().add(offset),
-                    len,
-                );
-            }
-            offset += len;
+            result.extend_from_slice(&chunk_data);
         }
-        debug_assert_eq!(offset, total_len);
 
         Ok(result)
     }
@@ -242,25 +237,31 @@ impl BlockManager {
         input: &[u8],
         original_size: usize,
     ) -> Result<Vec<u8>, BoxError> {
-        let mut i = 0;
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        if input.first() != Some(&FORMAT_MARKER) {
+            return Err(Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing block format marker",
+            )));
+        }
+
+        let mut i = 1;
         let mut chunks_with_flag = Vec::with_capacity(0x400000);
 
         while i < input.len() {
-            // Ensure at least 2 bytes available for length
-            if i + 3 > input.len() {
+            if i + 5 > input.len() {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "Incomplete chunk length",
                 )));
             }
 
-            // Read chunk flag and chunk length (u16, little-endian)
             let flag = input[i];
-            let len_bytes = [input[i + 1], input[i + 2]];
-            let chunk_len = u16::from_le_bytes(len_bytes) as usize;
-            i += 3;
+            let chunk_len = u32::from_le_bytes(input[i + 1..i + 5].try_into().unwrap()) as usize;
+            i += 5;
 
-            // Ensure enough data is available for this chunk
             if i + chunk_len > input.len() {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -276,13 +277,10 @@ impl BlockManager {
             chunks_with_flag
                 .par_iter()
                 .map(|(flag, start, end)| -> Result<Cow<'_, [u8]>, BoxError> {
-                    match flag {
-                        0 => Ok(Cow::Borrowed(&input[*start..*end])),
-                        1 => Ok(Cow::Owned(self.__decode(&input[*start..*end])?)),
-                        _ => Err(Box::new(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Unknown chunk flag: {}", flag),
-                        ))),
+                    if *flag == BLOCK_FLAG_RAW {
+                        Ok(Cow::Borrowed(&input[*start..*end]))
+                    } else {
+                        Ok(Cow::Owned(self.decode(*flag, &input[*start..*end])?))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -290,65 +288,36 @@ impl BlockManager {
 
         let total_len: usize = decompressed_chunks.iter().map(|c| c.len()).sum();
         let mut result: Vec<u8> = Vec::with_capacity(total_len.max(original_size));
-        // SAFETY: we set the length to the total output size and then
-        // fully initialize it by copying each chunk into the buffer.
-        unsafe {
-            result.set_len(total_len);
-        }
-        let mut offset = 0usize;
         for chunk_result in decompressed_chunks {
-            let bytes = chunk_result.as_ref();
-            let len = bytes.len();
-            if len == 0 {
-                continue;
-            }
-            // SAFETY: `offset + len` is always within `total_len`, and
-            // the source slice is valid for `len` bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), result.as_mut_ptr().add(offset), len);
-            }
-            offset += len;
+            result.extend_from_slice(chunk_result.as_ref());
         }
-        debug_assert_eq!(offset, total_len);
 
         Ok(result)
     }
-    /// Decode a single stored block: `flag` 0 = raw data, 1 = gzip. Used by
-    /// the streaming reader to decompress one block at a time.
+    /// Decode a single stored block. `flag` 0 = raw data, 2 = zstd. Used by the
+    /// streaming reader to decompress one block at a time.
     pub fn decompress_block(&self, flag: u8, data: &[u8]) -> Result<Vec<u8>, BoxError> {
-        match flag {
-            0 => Ok(data.to_vec()),
-            1 => self.__decode(data),
-            _ => Err(Box::new(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unknown chunk flag: {}", flag),
-            ))),
+        if flag == BLOCK_FLAG_RAW {
+            Ok(data.to_vec())
+        } else {
+            self.decode(flag, data)
         }
     }
 
-    /// Compress one block with its storage header (flag + u16 length + data).
+    /// Compress one block with its storage header (flag + u32 length + data).
     /// Used by the streaming writer to compress incrementally.
     pub fn compress_block(&self, chunk: &[u8]) -> Result<Vec<u8>, BoxError> {
-        let compressed_chunk = self.__encode(chunk)?;
+        let compressed_chunk = self.encode(chunk)?;
         let raw_len = chunk.len();
 
-        let mut out = Vec::with_capacity(compressed_chunk.len() + 3);
+        let mut out = Vec::with_capacity(compressed_chunk.len() + 5);
         if compressed_chunk.len() > raw_len {
-            out.push(0);
-            out.extend_from_slice(&(raw_len as u16).to_le_bytes());
+            out.push(BLOCK_FLAG_RAW);
+            out.extend_from_slice(&(raw_len as u32).to_le_bytes());
             out.extend_from_slice(chunk);
         } else {
-            if compressed_chunk.len() > 0x10000 {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "Compressed chunk length is greater than 64KiB: {:x}",
-                        compressed_chunk.len()
-                    ),
-                )));
-            }
-            out.push(1);
-            out.extend_from_slice(&(compressed_chunk.len() as u16).to_le_bytes());
+            out.push(BLOCK_FLAG_ZSTD);
+            out.extend_from_slice(&(compressed_chunk.len() as u32).to_le_bytes());
             out.extend_from_slice(&compressed_chunk);
         }
         Ok(out)
@@ -375,27 +344,24 @@ impl BlockManager {
         if sample.is_empty() {
             return false;
         }
-        match self.__encode(sample) {
+        match self.encode(sample) {
             Ok(encoded) => (encoded.len() as f64) < (sample.len() as f64) * COMPRESS_SKIP_RATIO,
             Err(_) => true,
         }
     }
 
-    // Input bytes less than 0x10000 (64KiB) - 0xa
-    fn __encode(&self, chunk: &[u8]) -> Result<Vec<u8>, BoxError> {
-        let result = Vec::with_capacity(u16::MAX as usize);
-
-        let mut encoder = GzEncoder::new(result, Compression::fast());
-        encoder.write_all(chunk)?;
-        Ok(encoder.finish()?)
+    fn encode(&self, chunk: &[u8]) -> Result<Vec<u8>, BoxError> {
+        Ok(zstd::bulk::compress(chunk, ZSTD_LEVEL)?)
     }
 
-    fn __decode(&self, chunk: &[u8]) -> Result<Vec<u8>, BoxError> {
-        let mut result = Vec::with_capacity(u16::MAX as usize);
-        let mut decoder = GzDecoder::new(chunk);
-
-        decoder.read_to_end(&mut result)?;
-        Ok(result)
+    fn decode(&self, flag: u8, chunk: &[u8]) -> Result<Vec<u8>, BoxError> {
+        match flag {
+            BLOCK_FLAG_ZSTD => Ok(zstd::stream::decode_all(chunk)?),
+            _ => Err(Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Unknown chunk flag: {}", flag),
+            ))),
+        }
     }
 }
 

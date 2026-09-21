@@ -29,7 +29,7 @@
 
 ```
 chunk 流 ──► 已知长度 ≤4MB？──► 内存缓冲（避免临时文件 IO）
-        └──► 大 / 未知 ──► 临时文件 spool（按 63KB 块压缩）
+        └──► 大 / 未知 ──► 临时文件 spool（按块 zstd 并行压缩，块大小默认 1MiB）
                         ──► 增量 BLAKE3 hash
                         ──► 写文件前先查重（dedup_or_link）
                               ├─ 命中：只加 link（引用计数 +1），不保留文件
@@ -37,7 +37,8 @@ chunk 流 ──► 已知长度 ≤4MB？──► 内存缓冲（避免临时�
 ```
 
 - 小文件（≤4MB，`INLINE_MEMORY_THRESHOLD`）：整段内存缓冲，哈希后先查重，命中则**连磁盘都不写**。
-- 大文件/未知长度：边收边写临时文件（按块压缩），内存恒定为「64 个 chunk 的通道缓冲 + 63KB 块」。payload channel 满时，frontend 的 `send().await` 阻塞，停止读取 socket，背压回客户端。
+- 大文件/未知长度：边收边写临时文件，块压缩走有界并行流水线（zstd，块默认 1MiB，全局并发受核数限制，按序落盘）。内存恒定为「通道缓冲 + 少量在途块」。payload channel 满时，frontend 的 `send().await` 阻塞，停止读取 socket，背压回客户端。
+- 不可压数据（JPEG/MP4/zip）先探测再决定，直接按原始存储，不做无谓压缩。压缩格式为 zstd 块（`flag(1) + len(u32 LE) + data`，文件首字节为格式标记），块默认 1MiB。
 - 去重按内容哈希 + 压缩标志；命中已有 source 就合并（加 link、引用计数 +1），提升空间利用率。
 
 ## 读路径（get / stream_get_response）

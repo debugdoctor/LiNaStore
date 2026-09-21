@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::dbexec::{DbClient, DbExecutor, reconcile_orphans_files};
-use crate::utils::BlockManager;
+use crate::utils::{BlockManager, FORMAT_MARKER};
 
 use super::dao::DirEntry;
 use super::dao::Link;
@@ -72,6 +72,8 @@ enum ObjectReaderInner {
         bm: Arc<BlockManager>,
         pending: Vec<u8>,
         pos: usize,
+        /// Whether the leading format marker has been consumed.
+        started: bool,
     },
 }
 
@@ -99,27 +101,42 @@ impl ObjectReader {
     }
 
     async fn read_block_chunk(&mut self, buf: &mut [u8]) -> Result<usize, BoxError> {
-        let ObjectReaderInner::Blocks { file, bm, pending, pos } = &mut self.inner else {
+        let ObjectReaderInner::Blocks { file, bm, pending, pos, started } = &mut self.inner else {
             unreachable!();
         };
         if *pos >= pending.len() {
             pending.clear();
             *pos = 0;
-            let mut header = [0u8; 3];
+
+            if !*started {
+                let mut marker = [0u8; 1];
+                if file.read(&mut marker).await? == 0 {
+                    return Ok(0);
+                }
+                if marker[0] != FORMAT_MARKER {
+                    return Err(boxed_io_error(
+                        io::ErrorKind::InvalidData,
+                        "missing block format marker",
+                    ));
+                }
+                *started = true;
+            }
+
+            let mut header = [0u8; 5];
             let read = file.read(&mut header).await?;
             if read == 0 {
                 return Ok(0);
             }
-            if read < 3 {
+            if read < 5 {
                 file.read_exact(&mut header[read..]).await?;
             }
             let flag = header[0];
-            let len = u16::from_le_bytes([header[1], header[2]]) as usize;
+            let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+
             let mut block = vec![0u8; len];
             file.read_exact(&mut block).await?;
             let bm = Arc::clone(bm);
-            let decoded = task::spawn_blocking(move || bm.decompress_block(flag, &block)).await??;
-            *pending = decoded;
+            *pending = task::spawn_blocking(move || bm.decompress_block(flag, &block)).await??;
         }
         let take = (pending.len() - *pos).min(buf.len());
         buf[..take].copy_from_slice(&pending[*pos..*pos + take]);
@@ -262,6 +279,7 @@ impl StoreManager {
                 bm: Arc::clone(&self.bm),
                 pending: Vec::new(),
                 pos: 0,
+                started: false,
             }
         } else {
             ObjectReaderInner::Plain(file)
@@ -473,9 +491,10 @@ impl StoreManager {
         compressed: bool,
     ) -> Result<bool, BoxError> {
         let block_size = bm.chunk_size();
-        let mut pending: Vec<u8> = Vec::with_capacity(block_size);
+        let mut pending: Vec<u8> = Vec::new();
         let mut effective = compressed;
         let mut decided = !compressed;
+        let mut marker_written = false;
         let mut inflight: VecDeque<JoinHandle<Result<Vec<u8>, BoxError>>> = VecDeque::new();
         let max_inflight = bm.max_threads().max(1);
 
@@ -507,8 +526,16 @@ impl StoreManager {
                         decided = true;
                     }
                     let block = std::mem::take(buf);
-                    Self::dispatch_block(file, &mut inflight, max_inflight, bm, block, effective)
-                        .await?;
+                    Self::dispatch_block(
+                        file,
+                        &mut inflight,
+                        max_inflight,
+                        bm,
+                        block,
+                        effective,
+                        &mut marker_written,
+                    )
+                    .await?;
                 }
                 buf.clear();
                 *inline = false;
@@ -521,8 +548,16 @@ impl StoreManager {
                     effective = bm.worth_compressing(&block);
                     decided = true;
                 }
-                Self::dispatch_block(file, &mut inflight, max_inflight, bm, block, effective)
-                    .await?;
+                Self::dispatch_block(
+                    file,
+                    &mut inflight,
+                    max_inflight,
+                    bm,
+                    block,
+                    effective,
+                    &mut marker_written,
+                )
+                .await?;
             }
         }
 
@@ -538,8 +573,16 @@ impl StoreManager {
                     effective = bm.worth_compressing(&pending);
                 }
                 let block = std::mem::take(&mut pending);
-                Self::dispatch_block(file, &mut inflight, max_inflight, bm, block, effective)
-                    .await?;
+                Self::dispatch_block(
+                    file,
+                    &mut inflight,
+                    max_inflight,
+                    bm,
+                    block,
+                    effective,
+                    &mut marker_written,
+                )
+                .await?;
             }
             Self::flush_blocks(file, &mut inflight).await?;
         }
@@ -570,6 +613,7 @@ impl StoreManager {
     /// Queue one block for compression, or write it raw. Compression runs on
     /// the blocking pool with bounded in-flight depth; results are awaited in
     /// submission order so the on-disk block order is preserved.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_block(
         file: &mut tokio::fs::File,
         inflight: &mut VecDeque<JoinHandle<Result<Vec<u8>, BoxError>>>,
@@ -577,10 +621,15 @@ impl StoreManager {
         bm: &Arc<BlockManager>,
         block: Vec<u8>,
         compressed: bool,
+        marker_written: &mut bool,
     ) -> Result<(), BoxError> {
         if !compressed {
             file.write_all(&block).await?;
             return Ok(());
+        }
+        if !*marker_written {
+            file.write_all(&[FORMAT_MARKER]).await?;
+            *marker_written = true;
         }
         // Hold a global compression slot until this block is encoded.
         let permit = bm.acquire_compress_slot().await;
