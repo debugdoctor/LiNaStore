@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS source (
     compressed BOOLEAN NOT NULL DEFAULT(0),
     size INT NOT NULL DEFAULT(0),
     count INT NOT NULL DEFAULT(0),
+    crc32 INTEGER,
     create_at TEXT NOT NULL,
     update_at TEXT NOT NULL
 );
@@ -47,6 +48,7 @@ pub struct Source {
     pub compressed: bool,
     pub size: u64,
     pub count: u64,
+    pub crc32: Option<u32>,
     pub create_at: String,
     pub update_at: String,
 }
@@ -78,9 +80,10 @@ impl Dao {
             .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
 
-        // Single-connection pool: all access serializes on one connection.
+        // Multi-connection pool in WAL mode: writes are serialized by DbExecutor,
+        // while reads can run concurrently across pooled connections.
         let pool = sqlx::pool::PoolOptions::<Sqlite>::new()
-            .max_connections(1)
+            .max_connections(8)
             .min_connections(1)
             .connect_with(options)
             .await
@@ -94,11 +97,27 @@ impl Dao {
         Ok(dao)
     }
 
+    pub(crate) fn pool(&self) -> &Pool<Sqlite> {
+        &self.pool
+    }
+
     async fn init_schema(&self) -> Result<()> {
         sqlx::query(SQL_INIT)
             .execute(&self.pool)
             .await
             .context("Failed to initialize database schema")?;
+
+        // Migrate legacy databases that predate `source.crc32`.
+        let cols: Vec<(i64, String)> = sqlx::query_as("SELECT cid, name FROM pragma_table_info('source')")
+            .fetch_all(&self.pool)
+            .await
+            .context("Failed to inspect source table schema")?;
+        if !cols.iter().any(|(_, name)| name == "crc32") {
+            sqlx::query("ALTER TABLE source ADD COLUMN crc32 INTEGER")
+                .execute(&self.pool)
+                .await
+                .context("Failed to migrate source.crc32 column")?;
+        }
         Ok(())
     }
 }
@@ -112,6 +131,16 @@ impl Dao {
         ext: &str,
         source_id: &str,
     ) -> Result<()> {
+        Self::insert_link_with_id_exec(&self.pool, id, name, ext, source_id).await
+    }
+
+    pub(crate) async fn insert_link_with_id_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        id: &str,
+        name: &str,
+        ext: &str,
+        source_id: &str,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO link (id, name, ext, source_id) VALUES (?1, ?2, ?3, ?4)",
         )
@@ -119,23 +148,31 @@ impl Dao {
         .bind(name)
         .bind(ext)
         .bind(source_id)
-        .execute(&self.pool)
+        .execute(exec)
         .await
         .context("Failed to insert link")?;
         Ok(())
     }
 
     pub async fn get_links_by_name(&self, name: &str, fuzzy: bool) -> Result<Vec<Link>> {
+        Self::get_links_by_name_exec(&self.pool, name, fuzzy).await
+    }
+
+    pub(crate) async fn get_links_by_name_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        name: &str,
+        fuzzy: bool,
+    ) -> Result<Vec<Link>> {
         let rows = if fuzzy {
             sqlx::query("SELECT id, name, ext, source_id FROM link WHERE name LIKE ?1")
                 .bind(name)
-                .fetch_all(&self.pool)
+                .fetch_all(exec)
                 .await
                 .context("Failed to query links by name (fuzzy)")?
         } else {
             sqlx::query("SELECT id, name, ext, source_id FROM link WHERE name = ?1")
                 .bind(name)
-                .fetch_all(&self.pool)
+                .fetch_all(exec)
                 .await
                 .context("Failed to query links by name")?
         };
@@ -201,9 +238,16 @@ impl Dao {
     }
 
     pub async fn delete_link_by_id(&self, id: &str) -> Result<()> {
+        Self::delete_link_by_id_exec(&self.pool, id).await
+    }
+
+    pub(crate) async fn delete_link_by_id_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        id: &str,
+    ) -> Result<()> {
         sqlx::query("DELETE FROM link WHERE id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(exec)
             .await
             .context("Failed to delete link")?;
         Ok(())
@@ -230,18 +274,32 @@ impl Dao {
         size: u64,
         count: u64,
     ) -> Result<()> {
+        Self::insert_source_with_count_exec(&self.pool, id, hash256, compressed, size, count, None)
+            .await
+    }
+
+    pub(crate) async fn insert_source_with_count_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        id: &str,
+        hash256: &str,
+        compressed: bool,
+        size: u64,
+        count: u64,
+        crc32: Option<u32>,
+    ) -> Result<()> {
         let now = chrono::Utc::now().naive_local().format("%Y-%m-%d %H:%M:%S").to_string();
         sqlx::query(
-            "INSERT INTO source (id, hash256, compressed, size, count, create_at, update_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO source (id, hash256, compressed, size, count, crc32, create_at, update_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(id)
         .bind(hash256)
         .bind(compressed)
         .bind(size as i64)
         .bind(count as i64)
+        .bind(crc32.map(|v| v as i64))
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(exec)
         .await
         .context("Failed to insert source")?;
         Ok(())
@@ -256,11 +314,18 @@ impl Dao {
     }
 
     pub async fn get_source_by_id(&self, id: &str) -> Result<Option<Source>> {
+        Self::get_source_by_id_exec(&self.pool, id).await
+    }
+
+    pub(crate) async fn get_source_by_id_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        id: &str,
+    ) -> Result<Option<Source>> {
         let row = sqlx::query(
-            "SELECT id, hash256, compressed, size, count, create_at, update_at FROM source WHERE id = ?1"
+            "SELECT id, hash256, compressed, size, count, crc32, create_at, update_at FROM source WHERE id = ?1"
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(exec)
         .await
         .context("Failed to query source by id")?;
 
@@ -270,17 +335,25 @@ impl Dao {
             compressed: r.get("compressed"),
             size: r.get::<i64, _>("size") as u64,
             count: r.get::<i64, _>("count") as u64,
+            crc32: r.get::<Option<i64>, _>("crc32").map(|v| v as u32),
             create_at: r.get("create_at"),
             update_at: r.get("update_at"),
         }))
     }
 
     pub async fn get_source_by_hash256(&self, hash256: &str) -> Result<Option<Source>> {
+        Self::get_source_by_hash256_exec(&self.pool, hash256).await
+    }
+
+    pub(crate) async fn get_source_by_hash256_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        hash256: &str,
+    ) -> Result<Option<Source>> {
         let row = sqlx::query(
-            "SELECT id, hash256, compressed, size, count, create_at, update_at FROM source WHERE hash256 = ?1"
+            "SELECT id, hash256, compressed, size, count, crc32, create_at, update_at FROM source WHERE hash256 = ?1"
         )
         .bind(hash256)
-        .fetch_optional(&self.pool)
+        .fetch_optional(exec)
         .await
         .context("Failed to query source by hash256")?;
 
@@ -290,6 +363,7 @@ impl Dao {
             compressed: r.get("compressed"),
             size: r.get::<i64, _>("size") as u64,
             count: r.get::<i64, _>("count") as u64,
+            crc32: r.get::<Option<i64>, _>("crc32").map(|v| v as u32),
             create_at: r.get("create_at"),
             update_at: r.get("update_at"),
         }))
@@ -300,10 +374,18 @@ impl Dao {
         link_id: &str,
         new_source_id: &str,
     ) -> Result<()> {
+        Self::update_link_source_id_exec(&self.pool, link_id, new_source_id).await
+    }
+
+    pub(crate) async fn update_link_source_id_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        link_id: &str,
+        new_source_id: &str,
+    ) -> Result<()> {
         sqlx::query("UPDATE link SET source_id = ?1 WHERE id = ?2")
             .bind(new_source_id)
             .bind(link_id)
-            .execute(&self.pool)
+            .execute(exec)
             .await
             .context("Failed to update link source_id")?;
         Ok(())
@@ -311,6 +393,18 @@ impl Dao {
 
     pub async fn update_source(
         &self,
+        id: &str,
+        new_hash256: &str,
+        new_compressed: bool,
+        new_size: u64,
+        new_count: u64,
+    ) -> Result<()> {
+        Self::update_source_exec(&self.pool, id, new_hash256, new_compressed, new_size, new_count)
+            .await
+    }
+
+    pub(crate) async fn update_source_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
         id: &str,
         new_hash256: &str,
         new_compressed: bool,
@@ -325,16 +419,23 @@ impl Dao {
         .bind(new_compressed)
         .bind(new_size as i64)
         .bind(new_count as i64)
-        .execute(&self.pool)
+        .execute(exec)
         .await
         .context("Failed to update source")?;
         Ok(())
     }
 
     pub async fn delete_source_by_id(&self, id: &str) -> Result<()> {
+        Self::delete_source_by_id_exec(&self.pool, id).await
+    }
+
+    pub(crate) async fn delete_source_by_id_exec<'e, E: sqlx::SqliteExecutor<'e>>(
+        exec: E,
+        id: &str,
+    ) -> Result<()> {
         sqlx::query("DELETE FROM source WHERE id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(exec)
             .await
             .context("Failed to delete source")?;
         Ok(())

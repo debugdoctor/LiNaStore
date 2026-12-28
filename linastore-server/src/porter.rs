@@ -9,12 +9,12 @@ use tokio::{
 use tracing::{Level, event, instrument};
 
 use crate::{
-    conveyer::{ConveyQueue, send_response},
+    conveyer::send_response,
     dtos::{
         Behavior, FlagType, OrderRequest, ResponseStream, PAYLOAD_UNKNOWN_LEN, Status,
         active_limit, channel_depth, in_flight_limit,
     },
-    shutdown::Shutdown,
+    state::AppState,
 };
 
 #[inline]
@@ -30,16 +30,13 @@ const PAYLOAD_RECV_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_CHUNK_SIZE: usize = 64 * 1024;
 
 #[instrument(skip_all)]
-pub async fn porter(root: &str) {
+pub async fn porter(state: Arc<AppState>) {
     event!(
         tracing::Level::INFO,
         "Porter started: meta-only order queue with streamed payloads"
     );
 
-    let store_manager = match StoreManager::new(root).await {
-        Ok(store_manager) => Arc::new(store_manager),
-        Err(e) => panic!("{}", e.to_string()),
-    };
+    let store_manager = Arc::clone(&state.store);
 
     let mut error_count = 0u32;
     // Active slot count = floor(CPUs / 2); in-flight = 2x active.
@@ -58,9 +55,8 @@ pub async fn porter(root: &str) {
     let mut tasks = JoinSet::new();
     let mut shutting_down = false;
 
-    let shutdown_status = Shutdown::get_instance();
-    let conveyers = ConveyQueue::get_instance();
-    let mut orders = match conveyers.take_orders() {
+    let shutdown_status = Arc::clone(&state.porter_shutdown);
+    let mut orders = match state.queue.take_orders() {
         Some(orders) => orders,
         None => {
             event!(Level::ERROR, "[porter] Order queue already taken");
@@ -257,67 +253,82 @@ async fn stream_get_response(
 ) -> Result<(), String> {
     let identifier_bytes = Bytes::copy_from_slice(identifier.as_bytes());
 
-    // Opening + (for LiNa) the CRC/integrity pre-pass hold an active slot;
-    // the actual streaming below does not.
+    // Opening + (for legacy objects without stored crc32, the pre-pass) hold an
+    // active slot; the actual streaming below does not.
     let (mut reader, checksum) = {
         let _slot = active.clone().acquire_owned().await;
+        let reader = match store_manager.open_read(identifier).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return send_response(
+                    reply,
+                    response_no_data(Status::FileNotFound, raw_identifier),
+                );
+            }
+            Err(_) => {
+                return send_response(
+                    reply,
+                    response_no_data(Status::InternalError, raw_identifier),
+                );
+            }
+        };
+
         if need_crc {
-            // LiNa protocol needs the CRC before the header, so compute it in a
-            // first streaming pass (also verifies integrity) before streaming data.
-            match open_verified_reader(store_manager, identifier).await {
-                Ok(mut reader) => {
-                    let data_len = reader.data_len();
-                    let mut hasher = crc32fast::Hasher::new();
-                    hasher.update(&[identifier_bytes.len() as u8]);
-                    hasher.update(&identifier_bytes);
-                    hasher.update(&(data_len as u32).to_le_bytes());
-                    let mut buf = vec![0u8; RESPONSE_CHUNK_SIZE];
-                    loop {
-                        let n = match reader.read_chunk(&mut buf).await {
-                            Ok(n) => n,
-                            Err(_) => {
+            if let Some(data_crc) = reader.data_crc32() {
+                // Fast path: combine the header CRC with the stored payload CRC32
+                // in O(1), avoiding a second full read/decompression pass.
+                let data_len = reader.data_len();
+                let mut hasher = crc32fast::Hasher::new();
+                hasher.update(&[identifier_bytes.len() as u8]);
+                hasher.update(&identifier_bytes);
+                hasher.update(&(data_len as u32).to_le_bytes());
+                let tail = crc32fast::Hasher::new_with_initial_len(data_crc, data_len);
+                hasher.combine(&tail);
+                (reader, hasher.finalize())
+            } else {
+                // Legacy fallback for objects stored before `source.crc32` existed.
+                drop(reader);
+                match open_verified_reader(store_manager, identifier).await {
+                    Ok(mut r) => {
+                        let data_len = r.data_len();
+                        let mut hasher = crc32fast::Hasher::new();
+                        hasher.update(&[identifier_bytes.len() as u8]);
+                        hasher.update(&identifier_bytes);
+                        hasher.update(&(data_len as u32).to_le_bytes());
+                        let mut buf = vec![0u8; RESPONSE_CHUNK_SIZE];
+                        loop {
+                            let n = match r.read_chunk(&mut buf).await {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    return send_response(
+                                        reply,
+                                        response_no_data(Status::InternalError, raw_identifier),
+                                    );
+                                }
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let checksum = hasher.finalize();
+                        match store_manager.open_read(identifier).await {
+                            Ok(Some(reader)) => (reader, checksum),
+                            _ => {
                                 return send_response(
                                     reply,
                                     response_no_data(Status::InternalError, raw_identifier),
                                 );
                             }
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..n]);
-                    }
-                    let checksum = hasher.finalize();
-                    match store_manager.open_read(identifier).await {
-                        Ok(Some(reader)) => (reader, checksum),
-                        _ => {
-                            return send_response(
-                                reply,
-                                response_no_data(Status::InternalError, raw_identifier),
-                            );
                         }
                     }
-                }
-                Err(status) => {
-                    return send_response(reply, response_no_data(status, raw_identifier));
+                    Err(status) => {
+                        return send_response(reply, response_no_data(status, raw_identifier));
+                    }
                 }
             }
         } else {
-            match store_manager.open_read(identifier).await {
-                Ok(Some(reader)) => (reader, 0),
-                Ok(None) => {
-                    return send_response(
-                        reply,
-                        response_no_data(Status::FileNotFound, raw_identifier),
-                    );
-                }
-                Err(_) => {
-                    return send_response(
-                        reply,
-                        response_no_data(Status::InternalError, raw_identifier),
-                    );
-                }
-            }
+            (reader, 0)
         }
     };
 

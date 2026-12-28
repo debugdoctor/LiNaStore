@@ -7,7 +7,7 @@ use std::{
     fs as stdfs, io,
     path::{Path, PathBuf},
     result::Result,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::fs;
@@ -49,6 +49,7 @@ pub struct StoreManager {
     root: PathBuf,
     db: DbClient,
     bm: Arc<BlockManager>,
+    db_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     dao: Dao,
 }
@@ -58,6 +59,7 @@ pub struct StoreManager {
 /// file in memory.
 pub struct ObjectReader {
     data_len: u64,
+    crc32: Option<u32>,
     expected_hash: String,
     hasher: blake3::Hasher,
     inner: ObjectReaderInner,
@@ -79,6 +81,10 @@ enum ObjectReaderInner {
 impl ObjectReader {
     pub fn data_len(&self) -> u64 {
         self.data_len
+    }
+
+    pub fn data_crc32(&self) -> Option<u32> {
+        self.crc32
     }
 
     pub async fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, BoxError> {
@@ -157,26 +163,41 @@ impl StoreManager {
         // Spawn the DB executor (owns SQLite, runs startup reconciliation).
         let (tx, rx) = mpsc::channel(1024);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let cache = Arc::new(crate::dbexec::MetaCache::new());
         let spawn_root = root_path.clone();
-        tokio::spawn(async move {
-            DbExecutor::spawn(spawn_root, rx, ready_tx).await;
+        let spawn_cache = Arc::clone(&cache);
+        let db_task = tokio::spawn(async move {
+            DbExecutor::spawn(spawn_root, rx, spawn_cache, ready_tx).await;
         });
-        ready_rx
+        let dao = ready_rx
             .await
             .map_err(|_| boxed_io_error(io::ErrorKind::Other, "DB executor failed to start"))??;
 
-        #[cfg(test)]
-        let dao = Dao::new(root_path.join("linadata").join("meta.db"))
-            .await
-            .map_err(|e| boxed_io_error(io::ErrorKind::Other, format!("dao: {}", e)))?;
-
         Ok(StoreManager {
             root: root_path, // Store owned path
-            db: DbClient::new(tx),
+            db: DbClient::new(tx, dao.clone(), cache),
             bm: Arc::new(BlockManager::new()),
+            db_task: Mutex::new(Some(db_task)),
             #[cfg(test)]
             dao,
         })
+    }
+
+    /// Stop the metadata executor and wait for its task to finish.
+    pub async fn shutdown(&self) -> Result<(), BoxError> {
+        let handle = self
+            .db_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        // Ask it to stop; even if the channel is already closed, wait for the task.
+        let _ = self.db.shutdown().await;
+        handle
+            .await
+            .map_err(|e| boxed_io_error(io::ErrorKind::Other, format!("DB executor join error: {}", e)))
     }
 
     pub async fn list(
@@ -257,6 +278,7 @@ impl StoreManager {
         };
         Ok(Some(ObjectReader {
             data_len: meta.size,
+            crc32: meta.crc32,
             expected_hash: meta.hash256,
             hasher: blake3::Hasher::new(),
             inner,
@@ -316,6 +338,7 @@ impl StoreManager {
         let bm = Arc::clone(&self.bm);
 
         let mut hasher = blake3::Hasher::new();
+        let mut crc_hasher = crc32fast::Hasher::new();
         let mut total = 0u64;
         // Inline (memory) until the body turns out to be large; spill to a
         // temp file once the buffer would exceed the threshold.
@@ -331,6 +354,7 @@ impl StoreManager {
             &mut payload,
             recv_timeout,
             &mut hasher,
+            &mut crc_hasher,
             &mut total,
             &mut inline,
             &mut buf,
@@ -350,6 +374,7 @@ impl StoreManager {
         };
 
         let new_hash256 = hasher.finalize().to_hex().to_string();
+        let new_crc32 = crc_hasher.finalize();
 
         // Size check before any commit.
         if let Some(expected) = expected_len {
@@ -420,7 +445,7 @@ impl StoreManager {
         // Metadata commit — serialized by the DB executor.
         let out = match self
             .db
-            .put_meta(file_name, &new_source_id, &new_hash256, compressed, total)
+            .put_meta(file_name, &new_source_id, &new_hash256, compressed, total, Some(new_crc32))
             .await
         {
             Ok(o) => o,
@@ -452,6 +477,7 @@ impl StoreManager {
         payload: &mut mpsc::Receiver<Bytes>,
         recv_timeout: Duration,
         hasher: &mut blake3::Hasher,
+        crc_hasher: &mut crc32fast::Hasher,
         total: &mut u64,
         inline: &mut bool,
         buf: &mut Vec<u8>,
@@ -476,6 +502,7 @@ impl StoreManager {
                 Err(_) => return Err(boxed_io_error(io::ErrorKind::Other, "payload stream stalled")),
             };
             hasher.update(&chunk);
+            crc_hasher.update(&chunk);
             *total += chunk.len() as u64;
 
             if *inline && buf.len() + chunk.len() <= INLINE_MEMORY_THRESHOLD {
@@ -658,16 +685,17 @@ impl StoreManager {
         // probed first: incompressible payloads (JPEG/MP4/zip) are stored raw.
         let bm = Arc::clone(&self.bm);
         let input_for_blocking = input.clone();
-        let (new_hash256, new_storage_bytes, compressed) =
-            task::spawn_blocking(move || -> Result<(String, Vec<u8>, bool), BoxError> {
+        let (new_hash256, new_crc32, new_storage_bytes, compressed) =
+            task::spawn_blocking(move || -> Result<(String, u32, Vec<u8>, bool), BoxError> {
                 let hash = utils::get_hash256_from_binary(&input_for_blocking);
+                let crc = crc32fast::hash(&input_for_blocking);
                 let effective = compressed && bm.worth_compressing(&input_for_blocking);
                 let encoded = if effective {
                     bm.compress_all(&input_for_blocking)?
                 } else {
                     input_for_blocking.to_vec()
                 };
-                Ok((hash, encoded, effective))
+                Ok((hash, crc, encoded, effective))
             })
             .await
             .map_err(|e| boxed_io_error(io::ErrorKind::Other, format!("encode task join error: {}", e)))??;
@@ -675,11 +703,10 @@ impl StoreManager {
         // Object file write — concurrent, no lock.
         let new_source_id = Self::file_name_gen();
         self.persist_source_bytes(&new_source_id, &new_storage_bytes).await?;
-
         // Metadata commit — serialized by the DB executor.
         let out = match self
             .db
-            .put_meta(file_name, &new_source_id, &new_hash256, compressed, new_size)
+            .put_meta(file_name, &new_source_id, &new_hash256, compressed, new_size, Some(new_crc32))
             .await
         {
             Ok(o) => o,

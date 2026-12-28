@@ -1,21 +1,80 @@
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use sqlx::sqlite::SqlitePoolOptions;
+use std::sync::RwLock;
+use std::time::Duration;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 pub const DEFAULT_BUCKET: &str = "default";
+const CACHE_SHARDS: usize = 16;
+const MAX_ENTRIES_PER_SHARD: usize = 4096;
 
-static MAPPER: OnceLock<Arc<BucketMapper>> = OnceLock::new();
+struct ShardedMapCache {
+    shards: [RwLock<HashMap<(String, String), String>>; CACHE_SHARDS],
+}
+
+impl ShardedMapCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn shard_idx(bucket: &str, key: &str) -> usize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bucket.hash(&mut h);
+        key.hash(&mut h);
+        (h.finish() as usize) % CACHE_SHARDS
+    }
+
+    fn get(&self, bucket: &str, key: &str) -> Option<String> {
+        let idx = Self::shard_idx(bucket, key);
+        let guard = self.shards[idx].read().ok()?;
+        // Avoid allocating Strings on cache hit by looking up? HashMap<(String, String), _>
+        // requires &(String, String) unless we wrap key or allocate; small key alloc is negligible
+        // compared to SQLite round-trip.
+        guard
+            .get(&(bucket.to_string(), key.to_string()))
+            .cloned()
+    }
+
+    fn insert(&self, bucket: &str, key: &str, val: String) {
+        let idx = Self::shard_idx(bucket, key);
+        if let Ok(mut guard) = self.shards[idx].write() {
+            if guard.len() >= MAX_ENTRIES_PER_SHARD {
+                guard.clear();
+            }
+            guard.insert((bucket.to_string(), key.to_string()), val);
+        }
+    }
+
+    fn remove(&self, bucket: &str, key: &str) {
+        let idx = Self::shard_idx(bucket, key);
+        if let Ok(mut guard) = self.shards[idx].write() {
+            guard.remove(&(bucket.to_string(), key.to_string()));
+        }
+    }
+}
 
 pub struct BucketMapper {
     pub pool: sqlx::SqlitePool,
+    cache: ShardedMapCache,
 }
 
 impl BucketMapper {
     pub async fn new(db_path: &Path) -> Result<Self, sqlx::Error> {
-        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5));
+
         let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
+            .max_connections(8)
+            .min_connections(1)
+            .connect_with(opts)
             .await?;
 
         sqlx::query(
@@ -36,17 +95,27 @@ impl BucketMapper {
         .execute(&pool)
         .await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            cache: ShardedMapCache::new(),
+        })
     }
 
     pub async fn resolve(&self, bucket: &str, key: &str) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar(
+        if let Some(cached) = self.cache.get(bucket, key) {
+            return Ok(Some(cached));
+        }
+        let found: Option<String> = sqlx::query_scalar(
             "SELECT internal_name FROM bucket_mappings WHERE bucket = ?1 AND key = ?2",
         )
         .bind(bucket)
         .bind(key)
         .fetch_optional(&self.pool)
-        .await
+        .await?;
+        if let Some(ref val) = found {
+            self.cache.insert(bucket, key, val.clone());
+        }
+        Ok(found)
     }
 
     /// Get-or-create a mapping. Reusing the same internal name across
@@ -72,10 +141,16 @@ impl BucketMapper {
         .await?;
 
         // Racy first-writes: return whichever name won the insert.
-        Ok(self
-            .resolve(bucket, key)
-            .await?
-            .unwrap_or_else(|| internal_name.to_string()))
+        let resolved: Option<String> = sqlx::query_scalar(
+            "SELECT internal_name FROM bucket_mappings WHERE bucket = ?1 AND key = ?2",
+        )
+        .bind(bucket)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let winner = resolved.unwrap_or_else(|| internal_name.to_string());
+        self.cache.insert(bucket, key, winner.clone());
+        Ok(winner)
     }
 
     pub async fn delete(&self, bucket: &str, key: &str) -> Result<(), sqlx::Error> {
@@ -84,6 +159,7 @@ impl BucketMapper {
             .bind(key)
             .execute(&self.pool)
             .await?;
+        self.cache.remove(bucket, key);
         Ok(())
     }
 
@@ -113,15 +189,4 @@ impl BucketMapper {
     }
 }
 
-pub async fn init_mapper(root: &Path) -> Result<(), sqlx::Error> {
-    let db_path = root.join("linadata").join("mappings.db");
-    let mapper = BucketMapper::new(&db_path).await?;
-    MAPPER.set(Arc::new(mapper)).map_err(|_| {
-        sqlx::Error::Protocol("Mapper already initialized".to_string())
-    })?;
-    Ok(())
-}
 
-pub fn get_mapper() -> Option<Arc<BucketMapper>> {
-    MAPPER.get().cloned()
-}

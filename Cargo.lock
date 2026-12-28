@@ -1126,6 +1126,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
+ "crc32fast",
  "nanoid",
  "rand 0.9.5",
  "rayon",

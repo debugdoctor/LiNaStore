@@ -3,10 +3,12 @@
 //! making multi-step ops (dedup, refcounts, link updates) atomic. Object file IO
 //! stays out of here so workers can do it concurrently.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -15,11 +17,79 @@ use crate::dao::{Dao, Link};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
+#[derive(Clone)]
 pub struct GetMetaOut {
     pub source_id: String,
     pub compressed: bool,
     pub size: u64,
     pub hash256: String,
+    pub crc32: Option<u32>,
+}
+
+const META_CACHE_SHARDS: usize = 16;
+const META_MAX_ENTRIES_PER_SHARD: usize = 4096;
+
+#[derive(Default)]
+struct MetaShard {
+    version: u64,
+    entries: HashMap<String, GetMetaOut>,
+}
+
+pub(crate) struct MetaCache {
+    shards: [RwLock<MetaShard>; META_CACHE_SHARDS],
+}
+
+impl MetaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(MetaShard::default())),
+        }
+    }
+
+    fn shard_idx(key: &str) -> usize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        (h.finish() as usize) % META_CACHE_SHARDS
+    }
+
+    fn get_with_version(&self, key: &str) -> (Option<GetMetaOut>, u64) {
+        let idx = Self::shard_idx(key);
+        match self.shards[idx].read() {
+            Ok(guard) => (guard.entries.get(key).cloned(), guard.version),
+            Err(_) => (None, 0),
+        }
+    }
+
+    fn insert_if_version(&self, key: &str, val: GetMetaOut, expected_ver: u64) {
+        let idx = Self::shard_idx(key);
+        if let Ok(mut guard) = self.shards[idx].write() {
+            if guard.version == expected_ver {
+                if guard.entries.len() >= META_MAX_ENTRIES_PER_SHARD {
+                    guard.entries.clear();
+                }
+                guard.entries.insert(key.to_string(), val);
+            }
+        }
+    }
+
+    fn set(&self, key: &str, val: GetMetaOut) {
+        let idx = Self::shard_idx(key);
+        if let Ok(mut guard) = self.shards[idx].write() {
+            guard.version = guard.version.wrapping_add(1);
+            if guard.entries.len() >= META_MAX_ENTRIES_PER_SHARD {
+                guard.entries.clear();
+            }
+            guard.entries.insert(key.to_string(), val);
+        }
+    }
+
+    fn invalidate(&self, key: &str) {
+        let idx = Self::shard_idx(key);
+        if let Ok(mut guard) = self.shards[idx].write() {
+            guard.version = guard.version.wrapping_add(1);
+            guard.entries.remove(key);
+        }
+    }
 }
 
 pub struct PutMetaOut {
@@ -30,16 +100,13 @@ pub struct PutMetaOut {
 }
 
 pub(crate) enum DbCmd {
-    GetMeta {
-        file_name: String,
-        reply: oneshot::Sender<Result<Option<GetMetaOut>, BoxError>>,
-    },
     PutMeta {
         file_name: String,
         new_source_id: String,
         hash256: String,
         compressed: bool,
         size: u64,
+        crc32: Option<u32>,
         reply: oneshot::Sender<Result<PutMetaOut, BoxError>>,
     },
     /// Pre-write dedup check: if no link exists for `file_name` and a source
@@ -66,12 +133,18 @@ pub(crate) enum DbCmd {
     ListSourceIds {
         reply: oneshot::Sender<Result<Vec<String>, BoxError>>,
     },
+    /// Stop accepting commands and exit after replying.
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 /// Client handle kept by `StoreManager`. Cloning shares the same queue.
 #[derive(Clone)]
 pub struct DbClient {
     tx: mpsc::Sender<DbCmd>,
+    dao: Dao,
+    cache: Arc<MetaCache>,
 }
 
 impl std::fmt::Debug for DbClient {
@@ -81,8 +154,8 @@ impl std::fmt::Debug for DbClient {
 }
 
 impl DbClient {
-    pub(crate) fn new(tx: mpsc::Sender<DbCmd>) -> Self {
-        Self { tx }
+    pub(crate) fn new(tx: mpsc::Sender<DbCmd>, dao: Dao, cache: Arc<MetaCache>) -> Self {
+        Self { tx, dao, cache }
     }
 
     async fn call<T, F>(&self, make: F) -> Result<T, BoxError>
@@ -100,9 +173,16 @@ impl DbClient {
     }
 
     pub async fn get_meta(&self, file_name: &str) -> Result<Option<GetMetaOut>, BoxError> {
-        let n = file_name.to_string();
-        self.call(move |reply| DbCmd::GetMeta { file_name: n, reply })
-            .await
+        let (cached, ver) = self.cache.get_with_version(file_name);
+        if let Some(meta) = cached {
+            return Ok(Some(meta));
+        }
+        let fetched = get_meta(&self.dao, file_name).await?;
+        if let Some(ref meta) = fetched {
+            self.cache
+                .insert_if_version(file_name, meta.clone(), ver);
+        }
+        Ok(fetched)
     }
 
     pub async fn put_meta(
@@ -112,6 +192,7 @@ impl DbClient {
         hash256: &str,
         compressed: bool,
         size: u64,
+        crc32: Option<u32>,
     ) -> Result<PutMetaOut, BoxError> {
         let (n, id, h) = (
             file_name.to_string(),
@@ -124,6 +205,7 @@ impl DbClient {
             hash256: h,
             compressed,
             size,
+            crc32,
             reply,
         })
         .await
@@ -176,6 +258,18 @@ impl DbClient {
     pub async fn list_source_ids(&self) -> Result<Vec<String>, BoxError> {
         self.call(|reply| DbCmd::ListSourceIds { reply }).await
     }
+
+    /// Ask the executor to finish its current command and exit.
+    pub async fn shutdown(&self) -> Result<(), BoxError> {
+        let (reply, reply_rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::Shutdown { reply })
+            .await
+            .map_err(|_| boxed_io_error(io::ErrorKind::Other, "DB executor not running"))?;
+        reply_rx
+            .await
+            .map_err(|_| boxed_io_error(io::ErrorKind::Other, "DB executor closed"))
+    }
 }
 
 pub struct DbExecutor;
@@ -186,7 +280,8 @@ impl DbExecutor {
     pub(crate) async fn spawn(
         root: PathBuf,
         rx: mpsc::Receiver<DbCmd>,
-        ready: oneshot::Sender<Result<(), BoxError>>,
+        cache: Arc<MetaCache>,
+        ready: oneshot::Sender<Result<Dao, BoxError>>,
     ) {
         let result = async {
             tokio::fs::create_dir_all(root.join("linadata"))
@@ -201,9 +296,9 @@ impl DbExecutor {
         .await;
 
         let (dao, root) = match result {
-            Ok(v) => {
-                let _ = ready.send(Ok(()));
-                v
+            Ok((dao, root)) => {
+                let _ = ready.send(Ok(dao.clone()));
+                (dao, root)
             }
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -211,13 +306,15 @@ impl DbExecutor {
             }
         };
 
-        Self::run(dao, root, rx).await;
+        Self::run(dao, root, cache, rx).await;
     }
 
-    async fn run(dao: Dao, root: PathBuf, mut rx: mpsc::Receiver<DbCmd>) {
+    async fn run(dao: Dao, root: PathBuf, cache: Arc<MetaCache>, mut rx: mpsc::Receiver<DbCmd>) {
         let _ = &root;
         while let Some(cmd) = rx.recv().await {
-            handle(&dao, cmd).await;
+            if !handle(&dao, &cache, cmd).await {
+                break;
+            }
         }
     }
 }
@@ -232,10 +329,12 @@ async fn reconcile_startup(dao: &Dao, root: &Path) -> Result<(), BoxError> {
     reconcile_orphans_files(&known_ids, root).await
 }
 
-async fn handle(dao: &Dao, cmd: DbCmd) {
+/// Handle one command. Returns `false` when the executor should stop.
+async fn handle(dao: &Dao, cache: &MetaCache, cmd: DbCmd) -> bool {
     match cmd {
-        DbCmd::GetMeta { file_name, reply } => {
-            let _ = reply.send(get_meta(dao, &file_name).await);
+        DbCmd::Shutdown { reply } => {
+            let _ = reply.send(());
+            return false;
         }
         DbCmd::PutMeta {
             file_name,
@@ -243,10 +342,22 @@ async fn handle(dao: &Dao, cmd: DbCmd) {
             hash256,
             compressed,
             size,
+            crc32,
             reply,
         } => {
-            let _ = reply
-                .send(put_meta(dao, &file_name, &new_source_id, &hash256, compressed, size).await);
+            let _ = reply.send(
+                put_meta(
+                    dao,
+                    cache,
+                    &file_name,
+                    &new_source_id,
+                    &hash256,
+                    compressed,
+                    size,
+                    crc32,
+                )
+                .await,
+            );
         }
         DbCmd::DedupOrLink {
             file_name,
@@ -254,15 +365,16 @@ async fn handle(dao: &Dao, cmd: DbCmd) {
             compressed,
             reply,
         } => {
-            let _ = reply
-                .send(dedup_or_link(dao, &file_name, &hash256, compressed).await);
+            let _ = reply.send(
+                dedup_or_link(dao, cache, &file_name, &hash256, compressed).await,
+            );
         }
         DbCmd::DeleteMeta {
             pattern,
             use_regex,
             reply,
         } => {
-            let _ = reply.send(delete_meta(dao, &pattern, use_regex).await);
+            let _ = reply.send(delete_meta(dao, cache, &pattern, use_regex).await);
         }
         DbCmd::List {
             pattern,
@@ -277,6 +389,7 @@ async fn handle(dao: &Dao, cmd: DbCmd) {
             let _ = reply.send(dao.list_source_ids().await.map_err(dao_to_boxed_error));
         }
     }
+    true
 }
 
 async fn get_meta(dao: &Dao, file_name: &str) -> Result<Option<GetMetaOut>, BoxError> {
@@ -298,6 +411,7 @@ async fn get_meta(dao: &Dao, file_name: &str) -> Result<Option<GetMetaOut>, BoxE
         compressed: source.compressed,
         size: source.size,
         hash256: source.hash256,
+        crc32: source.crc32,
     }))
 }
 
@@ -306,11 +420,13 @@ async fn get_meta(dao: &Dao, file_name: &str) -> Result<Option<GetMetaOut>, BoxE
 /// that became unreferenced.
 async fn put_meta(
     dao: &Dao,
+    cache: &MetaCache,
     file_name: &str,
     new_source_id: &str,
     hash256: &str,
     compressed: bool,
     size: u64,
+    crc32: Option<u32>,
 ) -> Result<PutMetaOut, BoxError> {
     let ext = Path::new(file_name)
         .extension()
@@ -324,14 +440,14 @@ async fn put_meta(
         released: Vec::new(),
     };
 
-    let links = dao
-        .get_links_by_name(file_name, false)
+    let mut tx = dao.pool().begin().await.map_err(dao_to_io_error)?;
+
+    let links = Dao::get_links_by_name_exec(&mut *tx, file_name, false)
         .await
         .map_err(dao_to_io_error)?;
 
     if let Some(link) = links.first() {
-        let source = dao
-            .get_source_by_id(&link.source_id)
+        let source = Dao::get_source_by_id_exec(&mut *tx, &link.source_id)
             .await
             .map_err(dao_to_io_error)?
             .ok_or_else(|| boxed_io_error(io::ErrorKind::NotFound, "Source not found"))?;
@@ -339,15 +455,34 @@ async fn put_meta(
         // Identical content already stored: nothing to replace.
         if source.hash256 == hash256 && source.compressed == compressed {
             out.keep_new = false;
+            tx.commit().await.map_err(dao_to_io_error)?;
+            cache.set(
+                file_name,
+                GetMetaOut {
+                    source_id: source.id,
+                    compressed: source.compressed,
+                    size: source.size,
+                    hash256: source.hash256,
+                    crc32: source.crc32,
+                },
+            );
             return Ok(out);
         }
 
         // New version: reference the new file, repoint the link, release the
         // old source if its refcount hits zero.
-        dao.insert_source(new_source_id, hash256, compressed, size)
-            .await
-            .map_err(dao_to_io_error)?;
-        dao.update_link_source_id(&link.id, new_source_id)
+        Dao::insert_source_with_count_exec(
+            &mut *tx,
+            new_source_id,
+            hash256,
+            compressed,
+            size,
+            1,
+            crc32,
+        )
+        .await
+        .map_err(dao_to_io_error)?;
+        Dao::update_link_source_id_exec(&mut *tx, &link.id, new_source_id)
             .await
             .map_err(dao_to_io_error)?;
 
@@ -356,7 +491,8 @@ async fn put_meta(
             .checked_sub(1)
             .ok_or_else(|| boxed_io_error(io::ErrorKind::Other, "Source count is 0"))?;
         if new_count > 0 {
-            dao.update_source(
+            Dao::update_source_exec(
+                &mut *tx,
                 &source.id,
                 &source.hash256,
                 source.compressed,
@@ -366,26 +502,37 @@ async fn put_meta(
             .await
             .map_err(dao_to_io_error)?;
         } else {
-            dao.delete_source_by_id(&source.id)
+            Dao::delete_source_by_id_exec(&mut *tx, &source.id)
                 .await
                 .map_err(dao_to_io_error)?;
             out.released.push(source.id.clone());
         }
+        tx.commit().await.map_err(dao_to_io_error)?;
+        cache.set(
+            file_name,
+            GetMetaOut {
+                source_id: new_source_id.to_string(),
+                compressed,
+                size,
+                hash256: hash256.to_string(),
+                crc32,
+            },
+        );
         return Ok(out);
     }
 
     // New file: dedup against existing sources by content hash.
-    if let Some(existing) = dao
-        .get_source_by_hash256(hash256)
+    if let Some(existing) = Dao::get_source_by_hash256_exec(&mut *tx, hash256)
         .await
         .map_err(dao_to_io_error)?
     {
         if existing.compressed == compressed {
             let link_id = Uuid::new_v4().to_string();
-            dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id)
+            Dao::insert_link_with_id_exec(&mut *tx, &link_id, file_name, &ext, &existing.id)
                 .await
                 .map_err(dao_to_io_error)?;
-            dao.update_source(
+            Dao::update_source_exec(
+                &mut *tx,
                 &existing.id,
                 &existing.hash256,
                 existing.compressed,
@@ -394,18 +541,48 @@ async fn put_meta(
             )
             .await
             .map_err(dao_to_io_error)?;
+            tx.commit().await.map_err(dao_to_io_error)?;
+            cache.set(
+                file_name,
+                GetMetaOut {
+                    source_id: existing.id,
+                    compressed: existing.compressed,
+                    size: existing.size,
+                    hash256: existing.hash256,
+                    crc32: existing.crc32,
+                },
+            );
             out.keep_new = false; // reuse existing source; worker deletes the new file
             return Ok(out);
         }
     }
 
     let link_id = Uuid::new_v4().to_string();
-    dao.insert_source(new_source_id, hash256, compressed, size)
+    Dao::insert_source_with_count_exec(
+        &mut *tx,
+        new_source_id,
+        hash256,
+        compressed,
+        size,
+        1,
+        crc32,
+    )
+    .await
+    .map_err(dao_to_io_error)?;
+    Dao::insert_link_with_id_exec(&mut *tx, &link_id, file_name, &ext, new_source_id)
         .await
         .map_err(dao_to_io_error)?;
-    dao.insert_link_with_id(&link_id, file_name, &ext, new_source_id)
-        .await
-        .map_err(dao_to_io_error)?;
+    tx.commit().await.map_err(dao_to_io_error)?;
+    cache.set(
+        file_name,
+        GetMetaOut {
+            source_id: new_source_id.to_string(),
+            compressed,
+            size,
+            hash256: hash256.to_string(),
+            crc32,
+        },
+    );
     Ok(out)
 }
 
@@ -414,19 +591,19 @@ async fn put_meta(
 /// id so the caller can skip writing a duplicate object file.
 async fn dedup_or_link(
     dao: &Dao,
+    cache: &MetaCache,
     file_name: &str,
     hash256: &str,
     compressed: bool,
 ) -> Result<Option<String>, BoxError> {
-    let links = dao
-        .get_links_by_name(file_name, false)
+    let mut tx = dao.pool().begin().await.map_err(dao_to_io_error)?;
+    let links = Dao::get_links_by_name_exec(&mut *tx, file_name, false)
         .await
         .map_err(dao_to_io_error)?;
     if !links.is_empty() {
         return Ok(None); // put_meta will handle the versioning path
     }
-    let existing = match dao
-        .get_source_by_hash256(hash256)
+    let existing = match Dao::get_source_by_hash256_exec(&mut *tx, hash256)
         .await
         .map_err(dao_to_io_error)?
     {
@@ -440,10 +617,11 @@ async fn dedup_or_link(
         .unwrap_or("")
         .to_string();
     let link_id = Uuid::new_v4().to_string();
-    dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id)
+    Dao::insert_link_with_id_exec(&mut *tx, &link_id, file_name, &ext, &existing.id)
         .await
         .map_err(dao_to_io_error)?;
-    dao.update_source(
+    Dao::update_source_exec(
+        &mut *tx,
         &existing.id,
         &existing.hash256,
         existing.compressed,
@@ -452,34 +630,49 @@ async fn dedup_or_link(
     )
     .await
     .map_err(dao_to_io_error)?;
+    tx.commit().await.map_err(dao_to_io_error)?;
+    cache.set(
+        file_name,
+        GetMetaOut {
+            source_id: existing.id.clone(),
+            compressed: existing.compressed,
+            size: existing.size,
+            hash256: existing.hash256.clone(),
+            crc32: existing.crc32,
+        },
+    );
     Ok(Some(existing.id))
 }
 
 /// Delete matching links, decrement refcounts, return unreferenced source ids.
 async fn delete_meta(
     dao: &Dao,
+    cache: &MetaCache,
     pattern: &str,
     use_regex: bool,
 ) -> Result<Vec<String>, BoxError> {
     let links = list_locked(dao, pattern, 0, false, use_regex).await?;
     let mut released = Vec::new();
+    let mut deleted_names = Vec::with_capacity(links.len());
 
+    let mut tx = dao.pool().begin().await.map_err(dao_to_io_error)?;
     for link in links {
-        let source = dao
-            .get_source_by_id(&link.source_id)
+        let source = Dao::get_source_by_id_exec(&mut *tx, &link.source_id)
             .await
             .map_err(dao_to_io_error)?
             .ok_or_else(|| boxed_io_error(io::ErrorKind::NotFound, "File not found"))?;
-        dao.delete_link_by_id(&link.id)
+        Dao::delete_link_by_id_exec(&mut *tx, &link.id)
             .await
             .map_err(dao_to_io_error)?;
+        deleted_names.push(link.name);
 
         let new_count = source
             .count
             .checked_sub(1)
             .ok_or_else(|| boxed_io_error(io::ErrorKind::Other, "Source count is 0"))?;
         if new_count > 0 {
-            dao.update_source(
+            Dao::update_source_exec(
+                &mut *tx,
                 &source.id,
                 &source.hash256,
                 source.compressed,
@@ -489,11 +682,15 @@ async fn delete_meta(
             .await
             .map_err(dao_to_io_error)?;
         } else {
-            dao.delete_source_by_id(&source.id)
+            Dao::delete_source_by_id_exec(&mut *tx, &source.id)
                 .await
                 .map_err(dao_to_io_error)?;
             released.push(source.id.clone());
         }
+    }
+    tx.commit().await.map_err(dao_to_io_error)?;
+    for name in &deleted_names {
+        cache.invalidate(name);
     }
 
     Ok(released)
@@ -641,7 +838,7 @@ fn boxed_io_error(kind: io::ErrorKind, message: impl Into<String>) -> BoxError {
     Box::new(io::Error::new(kind, message.into()))
 }
 
-fn dao_to_io_error(err: anyhow::Error) -> io::Error {
+fn dao_to_io_error<E: std::fmt::Display>(err: E) -> io::Error {
     io::Error::other(err.to_string())
 }
 
