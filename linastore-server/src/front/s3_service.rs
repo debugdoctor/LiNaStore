@@ -1,10 +1,9 @@
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use crate::{
-    conveyer::{AdmissionError, ConveyQueue},
+    conveyer::AdmissionError,
     dtos::{Behavior, OrderRequest, ResponseStream, PAYLOAD_UNKNOWN_LEN, Status},
-    mapper,
-    shutdown::Shutdown,
+    state::AppState,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
@@ -121,8 +120,12 @@ fn stream_body(rx: tokio::sync::mpsc::Receiver<Bytes>) -> S3Body {
 }
 
 /// Enqueue a body-less order (GET/HEAD/DELETE) and wait for the response.
-async fn process_through_queue(behavior: Behavior, identifier: &str) -> Result<ResponseStream, Status> {
-    let con_queue = ConveyQueue::get_instance();
+async fn process_through_queue(
+    state: &AppState,
+    behavior: Behavior,
+    identifier: &str,
+) -> Result<ResponseStream, Status> {
+    let con_queue = &state.queue;
     // Hold the in-flight permit for the whole request; released on return.
     let _permit = match con_queue.acquire_permit().await {
         Ok(permit) => permit,
@@ -165,11 +168,12 @@ async fn process_through_queue(behavior: Behavior, identifier: &str) -> Result<R
 /// Streaming upload: only the meta enters the queue; the body is forwarded
 /// chunk-by-chunk into the order's bounded channel while the worker processes.
 async fn put_through_queue(
+    state: &AppState,
     identifier: &str,
     data_len: u64,
     body: hyper::body::Incoming,
 ) -> Result<ResponseStream, Status> {
-    let con_queue = ConveyQueue::get_instance();
+    let con_queue = &state.queue;
     // Admission happens before any body byte is read: a full pool pauses the
     // client via TCP backpressure rather than rejecting a started upload.
     let _permit = match con_queue.acquire_permit().await {
@@ -235,22 +239,68 @@ async fn put_through_queue(
     }
 }
 
-async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Body>, hyper::http::Error> {
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{}=", key);
+    query.split('&').find_map(|p| p.strip_prefix(&prefix))
+}
+
+fn has_query_flag(query: &str, key: &str) -> bool {
+    let prefix = format!("{}=", key);
+    query.split('&').any(|p| p == key || p.starts_with(&prefix))
+}
+
+async fn handle_s3(
+    req: Request<hyper::body::Incoming>,
+    state: Arc<AppState>,
+) -> Result<Response<S3Body>, hyper::http::Error> {
     let method = req.method().clone();
     let uri = req.uri().to_string();
     let path = uri.split('?').next().unwrap_or(&uri);
     let query = uri.split('?').nth(1).unwrap_or("");
 
-    let some_mapper = mapper::get_mapper();
+    if let Err(err) = super::s3_sigv4::verify_s3_request(
+        method.as_str(),
+        path,
+        query,
+        req.headers(),
+        state.env.s3_access_key.as_deref(),
+        state.env.s3_secret_key.as_deref(),
+        &state.env.s3_region,
+        chrono::Utc::now(),
+    ) {
+        let (status, code, msg) = match err {
+            super::s3_sigv4::SigV4Error::Expired => (
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Request has expired",
+            ),
+            super::s3_sigv4::SigV4Error::AccessDenied(m) => {
+                (StatusCode::FORBIDDEN, "AccessDenied", m)
+            }
+            super::s3_sigv4::SigV4Error::InvalidRequest(m) => {
+                (StatusCode::BAD_REQUEST, "InvalidRequest", m)
+            }
+        };
+        return Ok(build_response(
+            status,
+            s3_error_xml(code, msg, path),
+            "application/xml",
+        ));
+    }
+
+    let mapper = &state.mapper;
 
     let resp = match method {
         Method::GET => {
             let (bucket, key) = parse_s3_path(path);
+            if let (Some(b), Some(k), Some(upload_id)) = (bucket, key, query_param(query, "uploadId")) {
+                return Ok(super::s3_multipart::list_parts(&state, b, k, upload_id).await);
+            }
             if bucket.is_none() {
-                let buckets = match &some_mapper {
-                    Some(m) => m.list_buckets().await.unwrap_or_else(|_| vec!["linastore".to_string()]),
-                    None => vec!["linastore".to_string()],
-                };
+                let buckets = mapper
+                    .list_buckets()
+                    .await
+                    .unwrap_or_else(|_| vec!["linastore".to_string()]);
                 build_response(StatusCode::OK, list_buckets_xml(&buckets), "application/xml")
             } else {
                 let bucket = bucket.unwrap();
@@ -262,23 +312,17 @@ async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Bod
                         .find_map(|p| p.strip_prefix("max-keys=").and_then(|v| v.parse().ok()))
                         .unwrap_or(1000);
 
-                    let files = match &some_mapper {
-                        Some(m) => m.list_bucket(bucket, prefix).await.unwrap_or_default(),
-                        None => vec![],
-                    };
+                    let files = mapper.list_bucket(bucket, prefix).await.unwrap_or_default();
                     let total = files.len() as u32;
                     let is_truncated = total > max_keys;
                     let shown: Vec<_> = files.into_iter().take(max_keys as usize).collect();
                     build_response(StatusCode::OK, list_objects_xml(&shown, bucket, prefix, max_keys, is_truncated), "application/xml")
                 } else {
                     let key = key.unwrap();
-                    let internal_name: Option<String> = match &some_mapper {
-                        Some(m) => m.resolve(bucket, key).await.unwrap_or(None),
-                        None => None,
-                    };
+                    let internal_name = mapper.resolve(bucket, key).await.unwrap_or(None);
                     match internal_name {
                         Some(ref name) => {
-                            match process_through_queue(Behavior::GetFile, &name).await {
+                            match process_through_queue(&state, Behavior::GetFile, &name).await {
                                 Ok(res) => {
                                     let content_type = get_mime_type(key);
                                     Response::builder()
@@ -310,13 +354,13 @@ async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Bod
             match key {
                 Some(k) => {
                     let (bucket, _) = parse_s3_path(path);
-                    let internal_name = match (bucket, &some_mapper) {
-                        (Some(b), Some(m)) => m.resolve(b, k).await.unwrap_or(None),
-                        _ => None,
+                    let internal_name = match bucket {
+                        Some(b) => mapper.resolve(b, k).await.unwrap_or(None),
+                        None => None,
                     };
                     match internal_name {
                         Some(name) => {
-                            match process_through_queue(Behavior::GetFile, &name).await {
+                            match process_through_queue(&state, Behavior::GetFile, &name).await {
                                 Ok(res) => {
                                     Response::builder()
                                         .status(StatusCode::OK)
@@ -336,31 +380,43 @@ async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Bod
             }
         }
         Method::PUT => {
-            let (_, key) = parse_s3_path(path);
+            let (bucket, key) = parse_s3_path(path);
             let key = match key {
                 Some(k) => k,
                 None => return Ok(build_response(StatusCode::OK, String::new(), "application/xml")),
             };
-            let (bucket, _) = parse_s3_path(path);
             let bucket = match bucket {
                 Some(b) => b,
                 None => return Ok(build_response(StatusCode::BAD_REQUEST, s3_error_xml("BadRequest", "Bucket name required", ""), "application/xml")),
             };
+            if let (Some(upload_id), Some(part_number)) = (
+                query_param(query, "uploadId"),
+                query_param(query, "partNumber").and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                return Ok(super::s3_multipart::upload_part(
+                    &state,
+                    bucket,
+                    key,
+                    upload_id,
+                    part_number,
+                    req.into_body(),
+                )
+                .await);
+            }
             let content_length: Option<u64> = req
                 .headers()
                 .get(hyper::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse().ok());
 
-            let internal_name = match &some_mapper {
-                Some(m) => {
-                    let suggested = Uuid::new_v4().to_string();
-                    m.register(bucket, key, &suggested).await.unwrap_or(suggested)
-                }
-                None => Uuid::new_v4().to_string(),
-            };
+            let suggested = Uuid::new_v4().to_string();
+            let internal_name = mapper
+                .register(bucket, key, &suggested)
+                .await
+                .unwrap_or(suggested);
 
             match put_through_queue(
+                &state,
                 &internal_name,
                 content_length.unwrap_or(PAYLOAD_UNKNOWN_LEN),
                 req.into_body(),
@@ -389,16 +445,34 @@ async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Bod
                 }
             }
         }
-        Method::DELETE => {
+        Method::POST => {
             let (bucket, key) = parse_s3_path(path);
             match (bucket, key) {
+                (Some(b), Some(k)) if has_query_flag(query, "uploads") => {
+                    super::s3_multipart::initiate_multipart(&state, b, k).await
+                }
+                (Some(b), Some(k)) if query_param(query, "uploadId").is_some() => {
+                    let upload_id = query_param(query, "uploadId").unwrap();
+                    super::s3_multipart::complete_multipart(&state, b, k, upload_id, req.into_body()).await
+                }
+                _ => build_response(
+                    StatusCode::BAD_REQUEST,
+                    s3_error_xml("InvalidRequest", "Unsupported POST operation.", path),
+                    "application/xml",
+                ),
+            }
+        }
+        Method::DELETE => {
+            let (bucket, key) = parse_s3_path(path);
+            if let (Some(b), Some(k), Some(upload_id)) = (bucket, key, query_param(query, "uploadId")) {
+                return Ok(super::s3_multipart::abort_multipart(&state, b, k, upload_id).await);
+            }
+            match (bucket, key) {
                 (Some(b), Some(k)) => {
-                    if let Some(m) = &some_mapper {
-                        let internal_name = m.resolve(b, k).await.unwrap_or(None);
-                        if let Some(name) = internal_name {
-                            let _ = m.delete(b, k).await;
-                            let _ = process_through_queue(Behavior::DeleteFile, &name).await;
-                        }
+                    let internal_name = mapper.resolve(b, k).await.unwrap_or(None);
+                    if let Some(name) = internal_name {
+                        let _ = mapper.delete(b, k).await;
+                        let _ = process_through_queue(&state, Behavior::DeleteFile, &name).await;
                     }
                     build_empty_response(StatusCode::NO_CONTENT)
                 }
@@ -415,7 +489,7 @@ async fn handle_s3(req: Request<hyper::body::Incoming>) -> Result<Response<S3Bod
 }
 
 #[instrument(skip_all)]
-pub async fn run_s3_server(addr: &str) {
+pub async fn run_s3_server(addr: &str, state: Arc<AppState>) {
     event!(Level::INFO, "S3-compatible service starting on {}", addr);
 
     let listener = match super::net::bind_listener(addr) {
@@ -426,7 +500,8 @@ pub async fn run_s3_server(addr: &str) {
         }
     };
 
-    let shutdown_status = Shutdown::get_instance();
+    let shutdown_status = Arc::clone(&state.front_shutdown);
+    let mut connections = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -439,17 +514,46 @@ pub async fn run_s3_server(addr: &str) {
 
                 super::net::tune_stream(&stream);
                 let io = TokioIo::new(stream);
-                tokio::task::spawn(async move {
-                    if let Err(err) = http1::Builder::new()
+                let conn_state = Arc::clone(&state);
+                let conn_shutdown = Arc::clone(&state.front_shutdown);
+                connections.spawn(async move {
+                    let conn = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(super::net::HEADER_READ_TIMEOUT)
-                        .serve_connection(io, service_fn(handle_s3))
-                        .await
-                    {
-                        event!(Level::ERROR, "Error serving S3 connection: {:?}", err);
+                        .serve_connection(
+                            io,
+                            service_fn(move |req| {
+                                handle_s3(req, Arc::clone(&conn_state))
+                            }),
+                        );
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        res = conn.as_mut() => {
+                            if let Err(err) = res {
+                                event!(Level::ERROR, "Error serving S3 connection: {:?}", err);
+                            }
+                        }
+                        _ = conn_shutdown.wait() => {
+                            conn.as_mut().graceful_shutdown();
+                            if let Err(err) = conn.as_mut().await {
+                                event!(Level::ERROR, "Error serving S3 connection: {:?}", err);
+                            }
+                        }
                     }
                 });
             }
+            Some(res) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = res {
+                    event!(Level::ERROR, "S3 connection task failed: {:?}", err);
+                }
+            }
+        }
+    }
+
+    // Front drained: wait for in-flight requests/connections to finish.
+    while let Some(res) = connections.join_next().await {
+        if let Err(err) = res {
+            event!(Level::ERROR, "S3 connection task failed: {:?}", err);
         }
     }
 }

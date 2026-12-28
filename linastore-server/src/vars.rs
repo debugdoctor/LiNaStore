@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::error::{Result, err_msg};
 use tracing::{event, instrument};
@@ -45,15 +45,21 @@ pub struct EnvVar {
     pub admin_username: String,
     pub admin_password: Option<String>,
     pub db_url: String,
+    pub s3_access_key: Option<String>,
+    pub s3_secret_key: Option<String>,
+    pub s3_region: String,
     /// Errors encountered during env parsing. Surfaced by `validate()` so that
     /// callers (e.g. `run_server`) fail fast on misconfigured inputs instead of
     /// silently falling back to defaults.
     init_errors: Vec<String>,
 }
 
-static ENV: OnceLock<Arc<EnvVar>> = OnceLock::new();
-
 impl EnvVar {
+    /// Read and parse all `LINASTORE_*` settings from the environment.
+    pub fn load() -> Arc<EnvVar> {
+        Arc::new(Self::initialize())
+    }
+
     fn read_admin_password_from_env() -> Option<String> {
         std::env::var("LINASTORE_ADMIN_PASSWORD")
             .ok()
@@ -156,6 +162,20 @@ impl EnvVar {
 
         event!(tracing::Level::INFO, "Database URL: {}", mask_db_url(&db_url));
 
+        let s3_access_key = std::env::var("LINASTORE_S3_ACCESS_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let s3_secret_key = std::env::var("LINASTORE_S3_SECRET_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let s3_region = std::env::var("LINASTORE_S3_REGION")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+
         EnvVar {
             ip_address,
             http_port,
@@ -166,12 +186,11 @@ impl EnvVar {
             admin_username,
             admin_password,
             db_url,
+            s3_access_key,
+            s3_secret_key,
+            s3_region,
             init_errors,
         }
-    }
-
-    pub fn get_instance() -> Arc<EnvVar> {
-        ENV.get_or_init(|| Arc::new(EnvVar::initialize())).clone()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -191,6 +210,12 @@ impl EnvVar {
         if self.auth_required && self.admin_password.is_none() {
             return Err(err_msg(
                 "Authentication is enabled, but no admin password was provided. Set LINASTORE_ADMIN_PASSWORD.",
+            ));
+        }
+
+        if self.s3_access_key.is_some() ^ self.s3_secret_key.is_some() {
+            return Err(err_msg(
+                "Both LINASTORE_S3_ACCESS_KEY and LINASTORE_S3_SECRET_KEY must be set together.",
             ));
         }
 

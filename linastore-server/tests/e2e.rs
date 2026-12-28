@@ -507,3 +507,103 @@ fn http_get_reads_s3_object() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.bytes().unwrap().to_vec(), data);
 }
+
+#[test]
+#[serial]
+fn s3_multipart_upload_roundtrip_and_abort() {
+    let server = ServerGuard::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+
+    let base_url = server.s3("mp", "big-obj.bin");
+
+    // 1. Initiate multipart upload
+    let init_resp = client
+        .post(format!("{base_url}?uploads"))
+        .send()
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let init_xml = init_resp.text().unwrap();
+    let start = init_xml.find("<UploadId>").unwrap() + "<UploadId>".len();
+    let end = init_xml[start..].find("</UploadId>").unwrap() + start;
+    let upload_id = &init_xml[start..end];
+    assert!(!upload_id.is_empty());
+
+    // 2. Upload two parts
+    let part1 = vec![0xAAu8; 128 * 1024];
+    let part2 = vec![0xBBu8; 64 * 1024 + 13];
+    let r1 = client
+        .put(format!("{base_url}?partNumber=1&uploadId={upload_id}"))
+        .body(part1.clone())
+        .send()
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let etag1 = r1.headers().get("ETag").unwrap().to_str().unwrap().to_string();
+
+    let r2 = client
+        .put(format!("{base_url}?partNumber=2&uploadId={upload_id}"))
+        .body(part2.clone())
+        .send()
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let etag2 = r2.headers().get("ETag").unwrap().to_str().unwrap().to_string();
+
+    // 3. List parts
+    let list_resp = client
+        .get(format!("{base_url}?uploadId={upload_id}"))
+        .send()
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_xml = list_resp.text().unwrap();
+    assert!(list_xml.contains("<PartNumber>1</PartNumber>"));
+    assert!(list_xml.contains("<PartNumber>2</PartNumber>"));
+
+    // 4. Complete multipart upload
+    let complete_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{etag2}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let comp_resp = client
+        .post(format!("{base_url}?uploadId={upload_id}"))
+        .body(complete_xml)
+        .send()
+        .unwrap();
+    assert_eq!(comp_resp.status(), StatusCode::OK);
+
+    // 5. GET merged object and verify bytes
+    let get_resp = client.get(&base_url).send().unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let mut expected = Vec::with_capacity(part1.len() + part2.len());
+    expected.extend_from_slice(&part1);
+    expected.extend_from_slice(&part2);
+    assert_eq!(get_resp.bytes().unwrap().to_vec(), expected);
+
+    // 6. Abort flow
+    let abort_url = server.s3("mp", "aborted.bin");
+    let abort_init = client
+        .post(format!("{abort_url}?uploads"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let s2 = abort_init.find("<UploadId>").unwrap() + "<UploadId>".len();
+    let e2 = abort_init[s2..].find("</UploadId>").unwrap() + s2;
+    let uid2 = &abort_init[s2..e2];
+    assert_eq!(
+        client
+            .delete(format!("{abort_url}?uploadId={uid2}"))
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        client
+            .get(format!("{abort_url}?uploadId={uid2}"))
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
