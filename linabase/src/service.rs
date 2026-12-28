@@ -20,7 +20,6 @@ use uuid::Uuid;
 use crate::dbexec::{DbClient, DbExecutor, reconcile_orphans_files};
 use crate::utils::{BlockManager, FORMAT_MARKER};
 
-use super::dao::DirEntry;
 use super::dao::Link;
 #[cfg(test)]
 use super::dao::Dao;
@@ -188,34 +187,6 @@ impl StoreManager {
         use_regex: bool,
     ) -> Result<Vec<Link>, BoxError> {
         self.db.list(pattern, n, isext, use_regex).await
-    }
-
-    pub async fn is_dir(&self, path: &str) -> Result<bool, BoxError> {
-        self.db.is_dir(path).await
-    }
-
-    pub async fn list_child_dirs(&self, parent: &str) -> Result<Vec<DirEntry>, BoxError> {
-        self.db.list_child_dirs(parent).await
-    }
-
-    pub async fn all_dirs(&self) -> Result<Vec<DirEntry>, BoxError> {
-        self.db.all_dirs().await
-    }
-
-    pub async fn mkdir(&self, path: &str, parent: &str) -> Result<(), BoxError> {
-        self.db.mkdir(path, parent).await
-    }
-
-    pub async fn rmdir(&self, path: &str) -> Result<(), BoxError> {
-        self.db.rmdir(path).await
-    }
-
-    pub async fn set_file_mode(&self, name: &str, mode: u32) -> Result<(), BoxError> {
-        self.db.set_file_mode(name, mode).await
-    }
-
-    pub async fn set_dir_mode(&self, path: &str, mode: u32) -> Result<(), BoxError> {
-        self.db.set_dir_mode(path, mode).await
     }
 }
 

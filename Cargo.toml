@@ -1,5 +1,5 @@
 [workspace]
-members = ["linabase", "linafs", "linastore-server"]
+members = ["linabase", "linastore-server"]
 resolver = "3"
 
 [profile.release]

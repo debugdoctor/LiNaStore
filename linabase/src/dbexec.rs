@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::dao::{Dao, DirEntry, Link};
+use crate::dao::{Dao, Link};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -65,36 +65,6 @@ pub(crate) enum DbCmd {
     },
     ListSourceIds {
         reply: oneshot::Sender<Result<Vec<String>, BoxError>>,
-    },
-    IsDir {
-        path: String,
-        reply: oneshot::Sender<Result<bool, BoxError>>,
-    },
-    ListChildDirs {
-        parent: String,
-        reply: oneshot::Sender<Result<Vec<DirEntry>, BoxError>>,
-    },
-    AllDirs {
-        reply: oneshot::Sender<Result<Vec<DirEntry>, BoxError>>,
-    },
-    Mkdir {
-        path: String,
-        parent: String,
-        reply: oneshot::Sender<Result<(), BoxError>>,
-    },
-    Rmdir {
-        path: String,
-        reply: oneshot::Sender<Result<(), BoxError>>,
-    },
-    SetFileMode {
-        name: String,
-        mode: u32,
-        reply: oneshot::Sender<Result<(), BoxError>>,
-    },
-    SetDirMode {
-        path: String,
-        mode: u32,
-        reply: oneshot::Sender<Result<(), BoxError>>,
     },
 }
 
@@ -206,58 +176,6 @@ impl DbClient {
     pub async fn list_source_ids(&self) -> Result<Vec<String>, BoxError> {
         self.call(|reply| DbCmd::ListSourceIds { reply }).await
     }
-
-    pub async fn is_dir(&self, path: &str) -> Result<bool, BoxError> {
-        let p = path.to_string();
-        self.call(move |reply| DbCmd::IsDir { path: p, reply })
-            .await
-    }
-
-    pub async fn list_child_dirs(&self, parent: &str) -> Result<Vec<DirEntry>, BoxError> {
-        let p = parent.to_string();
-        self.call(move |reply| DbCmd::ListChildDirs { parent: p, reply })
-            .await
-    }
-
-    pub async fn all_dirs(&self) -> Result<Vec<DirEntry>, BoxError> {
-        self.call(|reply| DbCmd::AllDirs { reply }).await
-    }
-
-    pub async fn mkdir(&self, path: &str, parent: &str) -> Result<(), BoxError> {
-        let (p, pa) = (path.to_string(), parent.to_string());
-        self.call(move |reply| DbCmd::Mkdir {
-            path: p,
-            parent: pa,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn rmdir(&self, path: &str) -> Result<(), BoxError> {
-        let p = path.to_string();
-        self.call(move |reply| DbCmd::Rmdir { path: p, reply })
-            .await
-    }
-
-    pub async fn set_file_mode(&self, name: &str, mode: u32) -> Result<(), BoxError> {
-        let n = name.to_string();
-        self.call(move |reply| DbCmd::SetFileMode {
-            name: n,
-            mode,
-            reply,
-        })
-        .await
-    }
-
-    pub async fn set_dir_mode(&self, path: &str, mode: u32) -> Result<(), BoxError> {
-        let p = path.to_string();
-        self.call(move |reply| DbCmd::SetDirMode {
-            path: p,
-            mode,
-            reply,
-        })
-        .await
-    }
 }
 
 pub struct DbExecutor;
@@ -311,8 +229,7 @@ async fn reconcile_startup(dao: &Dao, root: &Path) -> Result<(), BoxError> {
         .map_err(dao_to_io_error)?
         .into_iter()
         .collect();
-    reconcile_orphans_files(&known_ids, root).await?;
-    sync_dirs_from_links(dao).await
+    reconcile_orphans_files(&known_ids, root).await
 }
 
 async fn handle(dao: &Dao, cmd: DbCmd) {
@@ -358,32 +275,6 @@ async fn handle(dao: &Dao, cmd: DbCmd) {
         }
         DbCmd::ListSourceIds { reply } => {
             let _ = reply.send(dao.list_source_ids().await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::IsDir { path, reply } => {
-            let r = dao
-                .get_dir_by_path(&path)
-                .await
-                .map_err(dao_to_boxed_error)
-                .map(|d| d.is_some());
-            let _ = reply.send(r);
-        }
-        DbCmd::ListChildDirs { parent, reply } => {
-            let _ = reply.send(dao.list_dirs_by_parent(&parent).await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::AllDirs { reply } => {
-            let _ = reply.send(dao.list_all_dirs().await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::Mkdir { path, parent, reply } => {
-            let _ = reply.send(dao.insert_dir(&path, &parent).await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::Rmdir { path, reply } => {
-            let _ = reply.send(dao.delete_dir(&path).await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::SetFileMode { name, mode, reply } => {
-            let _ = reply.send(dao.set_link_mode(&name, mode).await.map_err(dao_to_boxed_error));
-        }
-        DbCmd::SetDirMode { path, mode, reply } => {
-            let _ = reply.send(dao.set_dir_mode(&path, mode).await.map_err(dao_to_boxed_error));
         }
     }
 }
@@ -491,7 +382,7 @@ async fn put_meta(
     {
         if existing.compressed == compressed {
             let link_id = Uuid::new_v4().to_string();
-            dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id, 420)
+            dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id)
                 .await
                 .map_err(dao_to_io_error)?;
             dao.update_source(
@@ -512,7 +403,7 @@ async fn put_meta(
     dao.insert_source(new_source_id, hash256, compressed, size)
         .await
         .map_err(dao_to_io_error)?;
-    dao.insert_link_with_id(&link_id, file_name, &ext, new_source_id, 420)
+    dao.insert_link_with_id(&link_id, file_name, &ext, new_source_id)
         .await
         .map_err(dao_to_io_error)?;
     Ok(out)
@@ -549,7 +440,7 @@ async fn dedup_or_link(
         .unwrap_or("")
         .to_string();
     let link_id = Uuid::new_v4().to_string();
-    dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id, 420)
+    dao.insert_link_with_id(&link_id, file_name, &ext, &existing.id)
         .await
         .map_err(dao_to_io_error)?;
     dao.update_source(
@@ -630,27 +521,6 @@ async fn list_locked(
             .map_err(dao_to_io_error)?
     };
     Ok(links)
-}
-
-async fn sync_dirs_from_links(dao: &Dao) -> Result<(), BoxError> {
-    let links = list_locked(dao, "*", 0, false, true).await?;
-    for link in &links {
-        if let Some(slash) = link.name.rfind('/') {
-            let parent = &link.name[..slash];
-            let parts: Vec<&str> = parent.split('/').collect();
-            let mut acc = String::new();
-            let mut prev = String::new();
-            for part in &parts {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(part);
-                let _ = dao.insert_dir(&acc, &prev).await;
-                prev = acc.clone();
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Filesystem cleanup against a set of known source ids. Pure file IO; used at

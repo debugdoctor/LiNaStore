@@ -10,7 +10,6 @@ CREATE TABLE IF NOT EXISTS link (
     name TEXT NOT NULL,
     ext TEXT NOT NULL,
     source_id TEXT NOT NULL,
-    mode INTEGER NOT NULL DEFAULT 420,
     FOREIGN KEY (source_id) REFERENCES source (id) ON DELETE RESTRICT
 );
 
@@ -27,14 +26,6 @@ CREATE TABLE IF NOT EXISTS source (
     update_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS dir (
-    path TEXT PRIMARY KEY,
-    parent TEXT NOT NULL DEFAULT '',
-    mode INTEGER NOT NULL DEFAULT 493
-);
-
-CREATE INDEX IF NOT EXISTS dir_parent_idx ON dir (parent);
-
 CREATE INDEX IF NOT EXISTS source_size_idx ON source (size);
 "#;
 
@@ -46,7 +37,6 @@ pub struct Link {
     pub name: String,
     pub ext: String,
     pub source_id: String,
-    pub mode: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -59,13 +49,6 @@ pub struct Source {
     pub count: u64,
     pub create_at: String,
     pub update_at: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct DirEntry {
-    pub path: String,
-    pub parent: String,
-    pub mode: u32,
 }
 
 // DAO struct for database operations
@@ -116,15 +99,6 @@ impl Dao {
             .execute(&self.pool)
             .await
             .context("Failed to initialize database schema")?;
-
-        // Migration: add mode column for existing databases
-        let _ = sqlx::query("ALTER TABLE link ADD COLUMN mode INTEGER NOT NULL DEFAULT 420")
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query("ALTER TABLE dir ADD COLUMN mode INTEGER NOT NULL DEFAULT 493")
-            .execute(&self.pool)
-            .await;
-
         Ok(())
     }
 }
@@ -137,16 +111,14 @@ impl Dao {
         name: &str,
         ext: &str,
         source_id: &str,
-        mode: u32,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO link (id, name, ext, source_id, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO link (id, name, ext, source_id) VALUES (?1, ?2, ?3, ?4)",
         )
         .bind(id)
         .bind(name)
         .bind(ext)
         .bind(source_id)
-        .bind(mode)
         .execute(&self.pool)
         .await
         .context("Failed to insert link")?;
@@ -155,13 +127,13 @@ impl Dao {
 
     pub async fn get_links_by_name(&self, name: &str, fuzzy: bool) -> Result<Vec<Link>> {
         let rows = if fuzzy {
-            sqlx::query("SELECT id, name, ext, source_id, mode FROM link WHERE name LIKE ?1")
+            sqlx::query("SELECT id, name, ext, source_id FROM link WHERE name LIKE ?1")
                 .bind(name)
                 .fetch_all(&self.pool)
                 .await
                 .context("Failed to query links by name (fuzzy)")?
         } else {
-            sqlx::query("SELECT id, name, ext, source_id, mode FROM link WHERE name = ?1")
+            sqlx::query("SELECT id, name, ext, source_id FROM link WHERE name = ?1")
                 .bind(name)
                 .fetch_all(&self.pool)
                 .await
@@ -175,7 +147,6 @@ impl Dao {
                 name: row.get("name"),
                 ext: row.get("ext"),
                 source_id: row.get("source_id"),
-                mode: row.get::<i64, _>("mode") as u32,
             })
             .collect();
 
@@ -183,7 +154,7 @@ impl Dao {
     }
 
     pub async fn get_links_by_ext(&self, ext: &str) -> Result<Vec<Link>> {
-        let rows = sqlx::query("SELECT id, name, ext, source_id, mode FROM link WHERE ext = ?1")
+        let rows = sqlx::query("SELECT id, name, ext, source_id FROM link WHERE ext = ?1")
             .bind(ext)
             .fetch_all(&self.pool)
             .await
@@ -196,7 +167,6 @@ impl Dao {
                 name: row.get("name"),
                 ext: row.get("ext"),
                 source_id: row.get("source_id"),
-                mode: row.get::<i64, _>("mode") as u32,
             })
             .collect();
 
@@ -205,12 +175,12 @@ impl Dao {
 
     pub async fn get_n_links(&self, n: u64) -> Result<Vec<Link>> {
         let rows = if n == 0 {
-            sqlx::query("SELECT id, name, ext, source_id, mode FROM link")
+            sqlx::query("SELECT id, name, ext, source_id FROM link")
                 .fetch_all(&self.pool)
                 .await
                 .context("Failed to query all links")?
         } else {
-            sqlx::query("SELECT id, name, ext, source_id, mode FROM link LIMIT ?1")
+            sqlx::query("SELECT id, name, ext, source_id FROM link LIMIT ?1")
                 .bind(n as i64)
                 .fetch_all(&self.pool)
                 .await
@@ -224,21 +194,10 @@ impl Dao {
                 name: row.get("name"),
                 ext: row.get("ext"),
                 source_id: row.get("source_id"),
-                mode: row.get::<i64, _>("mode") as u32,
             })
             .collect();
 
         Ok(links)
-    }
-
-    pub async fn set_link_mode(&self, name: &str, mode: u32) -> Result<()> {
-        sqlx::query("UPDATE link SET mode = ?1 WHERE name = ?2")
-            .bind(mode)
-            .bind(name)
-            .execute(&self.pool)
-            .await
-            .context("Failed to update link mode")?;
-        Ok(())
     }
 
     pub async fn delete_link_by_id(&self, id: &str) -> Result<()> {
@@ -247,82 +206,6 @@ impl Dao {
             .execute(&self.pool)
             .await
             .context("Failed to delete link")?;
-        Ok(())
-    }
-}
-
-// Directory CRUD operations.
-impl Dao {
-    pub async fn insert_dir(&self, path: &str, parent: &str) -> Result<()> {
-        sqlx::query("INSERT INTO dir (path, parent, mode) VALUES (?1, ?2, 493)")
-            .bind(path)
-            .bind(parent)
-            .execute(&self.pool)
-            .await
-            .context("Failed to insert dir")?;
-        Ok(())
-    }
-
-    pub async fn delete_dir(&self, path: &str) -> Result<()> {
-        sqlx::query("DELETE FROM dir WHERE path = ?1")
-            .bind(path)
-            .execute(&self.pool)
-            .await
-            .context("Failed to delete dir")?;
-        Ok(())
-    }
-
-    pub async fn get_dir_by_path(&self, path: &str) -> Result<Option<DirEntry>> {
-        let row = sqlx::query("SELECT path, parent, mode FROM dir WHERE path = ?1")
-            .bind(path)
-            .fetch_optional(&self.pool)
-            .await
-            .context("Failed to get dir by path")?;
-        Ok(row.map(|r: sqlx::sqlite::SqliteRow| DirEntry {
-            path: r.get("path"),
-            parent: r.get("parent"),
-            mode: r.get::<i64, _>("mode") as u32,
-        }))
-    }
-
-    pub async fn list_dirs_by_parent(&self, parent: &str) -> Result<Vec<DirEntry>> {
-        let rows = sqlx::query("SELECT path, parent, mode FROM dir WHERE parent = ?1 ORDER BY path")
-            .bind(parent)
-            .fetch_all(&self.pool)
-            .await
-            .context("Failed to list dirs by parent")?;
-        Ok(rows
-            .into_iter()
-            .map(|r: sqlx::sqlite::SqliteRow| DirEntry {
-                path: r.get("path"),
-                parent: r.get("parent"),
-                mode: r.get::<i64, _>("mode") as u32,
-            })
-            .collect())
-    }
-
-    pub async fn list_all_dirs(&self) -> Result<Vec<DirEntry>> {
-        let rows = sqlx::query("SELECT path, parent, mode FROM dir ORDER BY path")
-            .fetch_all(&self.pool)
-            .await
-            .context("Failed to list all dirs")?;
-        Ok(rows
-            .into_iter()
-            .map(|r: sqlx::sqlite::SqliteRow| DirEntry {
-                path: r.get("path"),
-                parent: r.get("parent"),
-                mode: r.get::<i64, _>("mode") as u32,
-            })
-            .collect())
-    }
-
-    pub async fn set_dir_mode(&self, path: &str, mode: u32) -> Result<()> {
-        sqlx::query("UPDATE dir SET mode = ?1 WHERE path = ?2")
-            .bind(mode)
-            .bind(path)
-            .execute(&self.pool)
-            .await
-            .context("Failed to update dir mode")?;
         Ok(())
     }
 }
@@ -485,7 +368,7 @@ mod tests {
             .await
             .expect("Failed to insert source");
 
-        let result = dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id, 420).await;
+        let result = dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id).await;
         if let Err(e) = &result {
             eprintln!("Error inserting link: {:?}", e);
         }
@@ -503,7 +386,7 @@ mod tests {
         dao.insert_source(&source_id, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
 
@@ -531,10 +414,10 @@ mod tests {
         dao.insert_source(&source_id2, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file1.txt", "txt", &source_id1, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file1.txt", "txt", &source_id1)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file2.txt", "txt", &source_id2, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file2.txt", "txt", &source_id2)
             .await
             .expect("Failed to insert link");
 
@@ -577,13 +460,13 @@ mod tests {
         dao.insert_source(&source_id3, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file1.txt", "txt", &source_id1, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file1.txt", "txt", &source_id1)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file2.txt", "txt", &source_id2, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file2.txt", "txt", &source_id2)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file3.pdf", "pdf", &source_id3, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file3.pdf", "pdf", &source_id3)
             .await
             .expect("Failed to insert link");
 
@@ -613,13 +496,13 @@ mod tests {
         dao.insert_source(&source_id3, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file1.txt", "txt", &source_id1, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file1.txt", "txt", &source_id1)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file2.txt", "txt", &source_id2, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file2.txt", "txt", &source_id2)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file3.txt", "txt", &source_id3, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "file3.txt", "txt", &source_id3)
             .await
             .expect("Failed to insert link");
 
@@ -641,7 +524,7 @@ mod tests {
         dao.insert_source(&source_id, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
 
@@ -745,7 +628,7 @@ mod tests {
         dao.insert_source(&source_id2, hash256, false, 1024)
             .await
             .expect("Failed to insert source");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id1, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id1)
             .await
             .expect("Failed to insert link");
 
@@ -833,7 +716,7 @@ mod tests {
             .expect("Failed to insert source");
 
         // Insert link referencing the source
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "test_file.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
 
@@ -865,13 +748,13 @@ mod tests {
             .await
             .expect("Failed to insert source");
 
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link1.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link1.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link2.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link2.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
-        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link3.txt", "txt", &source_id, 420)
+        dao.insert_link_with_id(&Uuid::new_v4().to_string(), "link3.txt", "txt", &source_id)
             .await
             .expect("Failed to insert link");
 
