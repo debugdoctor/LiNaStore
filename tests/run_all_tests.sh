@@ -10,7 +10,7 @@
 # - Java client tests
 # =============================================================================
 
-set -e
+set -eo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -33,6 +33,7 @@ fi
 SERVER_HOST="${SERVER_HOST:-127.0.0.1}"
 SERVER_PORT="${SERVER_PORT:-8096}"
 HTTP_PORT="${HTTP_PORT:-8086}"
+S3_PORT="${S3_PORT:-8087}"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-admin123}"
 TEST_DATA_SIZE="${TEST_DATA_SIZE:-1024}"
@@ -143,35 +144,41 @@ start_server() {
     while [ $attempt -lt $max_attempts ]; do
         local try_http_port=$((20000 + RANDOM % 20000))
         local try_server_port=$((try_http_port + 10))
-        if [ $try_server_port -gt 65000 ]; then
+        local try_s3_port=$((try_http_port + 20))
+        if [ $try_s3_port -gt 65000 ]; then
             attempt=$((attempt + 1))
             continue
         fi
 
         # Start server in background with nohup to fully detach from terminal
-        nohup env \
-            RUST_LOG=info \
-            LINASTORE_STORAGE_DIR="$TEST_STORAGE_DIR" \
-            LINASTORE_DB_URL="sqlite:$TEST_DB_PATH" \
-            LINASTORE_HTTP_PORT="$try_http_port" \
-            LINASTORE_ADVANCED_PORT="$try_server_port" \
-            ./target/debug/linastore-server start --foreground > /tmp/linastore_test.log 2>&1 &
-        
-        SERVER_PID=$!
-        disown $SERVER_PID 2>/dev/null || true
-        echo $SERVER_PID > /tmp/linastore_test.pid
+        (
+            cd "$TEST_STORAGE_DIR"
+            nohup env \
+                RUST_LOG=info \
+                LINASTORE_STORAGE_DIR="$TEST_STORAGE_DIR" \
+                LINASTORE_DB_URL="sqlite:$TEST_DB_PATH" \
+                LINASTORE_HTTP_PORT="$try_http_port" \
+                LINASTORE_S3_PORT="$try_s3_port" \
+                LINASTORE_ADVANCED_PORT="$try_server_port" \
+                "$PROJECT_ROOT/target/debug/linastore-server" start --foreground > /tmp/linastore_test.log 2>&1 &
+            echo $! > /tmp/linastore_test.pid
+            disown $! 2>/dev/null || true
+        )
+        SERVER_PID=$(cat /tmp/linastore_test.pid)
         
         log_info "Server PID: $SERVER_PID"
         
         # Wait for server to be ready
         if wait_for_server "$SERVER_HOST" "$try_server_port" 30 && \
-           wait_for_server "$SERVER_HOST" "$try_http_port" 10; then
+           wait_for_server "$SERVER_HOST" "$try_http_port" 10 && \
+           wait_for_server "$SERVER_HOST" "$try_s3_port" 10; then
             SERVER_PORT="$try_server_port"
             HTTP_PORT="$try_http_port"
+            S3_PORT="$try_s3_port"
             return 0
         fi
 
-        log_warning "Port attempt failed (lina=$try_server_port http=$try_http_port); retrying..."
+        log_warning "Port attempt failed (lina=$try_server_port http=$try_http_port s3=$try_s3_port); retrying..."
         cat /tmp/linastore_test.log
         kill $SERVER_PID 2>/dev/null || true
         rm -f /tmp/linastore_test.pid
@@ -237,6 +244,7 @@ test_python_client() {
        --mode auth-free \
        --host "$SERVER_HOST" \
        --port "$SERVER_PORT" \
+       --s3-port "$S3_PORT" \
        --data-size "$TEST_DATA_SIZE" 2>&1 | tee /tmp/python_test.log; then
         log_success "Python client tests"
     else
@@ -262,11 +270,12 @@ test_c_client() {
         "$PROJECT_ROOT/tests/test_c_client.c" \
         "$PROJECT_ROOT/client/c/src/linaclient.c" \
         "$PROJECT_ROOT/client/c/src/crc32.c" \
+        "$PROJECT_ROOT/client/c/src/linas3.c" \
         -I"$PROJECT_ROOT/client/c/src" \
         -lssl -lcrypto 2>&1; then
         
         log_info "Running C client tests..."
-        if "$TEST_BIN" "$SERVER_HOST" "$SERVER_PORT" 2>&1 | tee /tmp/c_test.log; then
+        if "$TEST_BIN" "$SERVER_HOST" "$SERVER_PORT" "$S3_PORT" 2>&1 | tee /tmp/c_test.log; then
             log_success "C client tests"
         else
             log_error "C client tests"
@@ -301,11 +310,12 @@ test_cpp_client() {
         "$PROJECT_ROOT/client/cpp/src/linaclient.cpp" \
         "$PROJECT_ROOT/client/cpp/src/crc32.cpp" \
         "$PROJECT_ROOT/client/cpp/src/token_management.cpp" \
+        "$PROJECT_ROOT/client/cpp/src/linas3.cpp" \
         -I"$PROJECT_ROOT/client/cpp/src" \
         -lssl -lcrypto 2>&1; then
         
         log_info "Running C++ client tests..."
-        if "$TEST_BIN" "$SERVER_HOST" "$SERVER_PORT" 2>&1 | tee /tmp/cpp_test.log; then
+        if "$TEST_BIN" "$SERVER_HOST" "$SERVER_PORT" "$S3_PORT" 2>&1 | tee /tmp/cpp_test.log; then
             log_success "C++ client tests"
         else
             log_error "C++ client tests"
@@ -355,7 +365,7 @@ test_java_client() {
     
     log_info "Running Java client tests..."
     if mvn exec:java -Dexec.mainClass="com.aimerick.linastore.TestRunner" \
-       -Dexec.args="$SERVER_HOST $SERVER_PORT" 2>&1 | tee /tmp/java_test.log; then
+       -Dexec.args="$SERVER_HOST $SERVER_PORT $S3_PORT" 2>&1 | tee /tmp/java_test.log; then
         log_success "Java client tests"
     else
         log_error "Java client tests"

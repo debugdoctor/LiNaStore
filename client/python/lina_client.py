@@ -515,28 +515,12 @@ class LiNaStoreClient:
                 raise LiNaStoreConnectionError(f"Failed to send request for file {file_name}: {str(e)}")
 
             try:
-                header_len = self.LINA_HEADER_BASE_LENGTH + len(identifier)
-                header = self._recv_all(header_len)
+                flags, identifier_recv, length, checksum = self._read_response_header()
             except socket.error as e:
                 raise LiNaStoreConnectionError(f"Failed to receive header for file {file_name}: {str(e)}")
-            
-            data_pointer = 0
 
-            flags = int(header[0])
-            data_pointer += 1
-
-            ilen_recv = int(header[data_pointer])
-            data_pointer += 1
-
-            identifier_recv = header[data_pointer: data_pointer + ilen_recv]
-            data_pointer += ilen_recv
-
-            length = int.from_bytes(header[data_pointer: data_pointer + 4], 'little')
-            data_pointer += 4
-
-            checksum = int.from_bytes(header[data_pointer: data_pointer + 4], 'little')
-            data_pointer += 4
-
+            if flags == 6:
+                raise LiNaStoreOverloadedError(f"Server overloaded for file: {file_name}")
             if flags != 0:
                 raise LiNaStoreProtocolError(f"Server returned error code: {flags} for file: {file_name}")
 
@@ -599,13 +583,14 @@ class LiNaStoreClient:
                 raise LiNaStoreConnectionError(f"Failed to send delete request for file {file_name}: {str(e)}")
 
             try:
-                header_len = self.LINA_HEADER_BASE_LENGTH + len(identifier)
-                resp = self._recv_all(header_len)
+                status, _, _, _ = self._read_response_header()
             except socket.error as e:
                 raise LiNaStoreConnectionError(f"Failed to receive delete response for file {file_name}: {str(e)}")
 
-            if resp[0] != 0:
-                raise LiNaStoreProtocolError(f"Server returned error code: {resp[0]} for file: {file_name}")
+            if status == 6:
+                raise LiNaStoreOverloadedError(f"Server overloaded for file: {file_name}")
+            if status != 0:
+                raise LiNaStoreProtocolError(f"Server returned error code: {status} for file: {file_name}")
 
             return True
         finally:

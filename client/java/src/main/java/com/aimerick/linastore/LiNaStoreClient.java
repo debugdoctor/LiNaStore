@@ -463,14 +463,13 @@ public class LiNaStoreClient {
                 throw new LiNaStoreConnectionException("Failed to send request for file: " + fileName, e);
             }
 
-            // Read response header
-            int headerLen = LINA_HEADER_BASE_LENGTH + ilen;
-            byte[] header = new byte[headerLen];
+            // Read response header prefix: status(1) + ilen(1), then tail: identifier(ilen) + dlen(4) + checksum(4)
+            byte[] prefix = new byte[2];
             int totalRead = 0;
-            while (totalRead < header.length) {
+            while (totalRead < prefix.length) {
                 int read;
                 try {
-                    read = is.read(header, totalRead, header.length - totalRead);
+                    read = is.read(prefix, totalRead, prefix.length - totalRead);
                 } catch (IOException e) {
                     throw new LiNaStoreConnectionException("Failed to read header for file: " + fileName, e);
                 }
@@ -479,27 +478,33 @@ public class LiNaStoreClient {
                 }
                 totalRead += read;
             }
-
-            if (totalRead < header.length) {
-                throw new LiNaStoreProtocolException("Incomplete response header received: " + totalRead + " < " + header.length);
+            int ilenRecvInt = prefix[1] & 0xFF;
+            byte ilenRecv = (byte) ilenRecvInt;
+            byte[] tail = new byte[ilenRecvInt + 8];
+            totalRead = 0;
+            while (totalRead < tail.length) {
+                int read;
+                try {
+                    read = is.read(tail, totalRead, tail.length - totalRead);
+                } catch (IOException e) {
+                    throw new LiNaStoreConnectionException("Failed to read header tail for file: " + fileName, e);
+                }
+                if (read == -1) {
+                    throw new LiNaStoreConnectionException("Connection closed while reading header tail for file: " + fileName);
+                }
+                totalRead += read;
             }
 
             // Check response flag first
-            if (header[0] != 0) {
-                throw new LiNaStoreProtocolException("Server returned error code: " + header[0] + " for file: " + fileName);
+            if (prefix[0] != 0) {
+                throw new LiNaStoreProtocolException("Server returned error code: " + (prefix[0] & 0xFF) + " for file: " + fileName);
             }
 
-            // Parse header: flags(1) + ilen(1) + identifier(ilen) + dlen(4) + checksum(4)
-            int p = 1; // Skip flag
-            byte ilenRecv = header[p];
-            p += 1;
-            byte[] identifierRecv = new byte[ilenRecv];
-            System.arraycopy(header, p, identifierRecv, 0, ilenRecv);
-            p += ilenRecv;
-            int dataLength = ByteBuffer.wrap(header, p, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
-            p += 4;
+            byte[] identifierRecv = new byte[ilenRecvInt];
+            System.arraycopy(tail, 0, identifierRecv, 0, ilenRecvInt);
+            int dataLength = ByteBuffer.wrap(tail, ilenRecvInt, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
             byte[] checksumRecv = new byte[4];
-            System.arraycopy(header, p, checksumRecv, 0, 4);
+            System.arraycopy(tail, ilenRecvInt + 4, checksumRecv, 0, 4);
 
             if (dataLength < 0) {
                 throw new LiNaStoreProtocolException("Invalid data length received: " + dataLength);
@@ -627,14 +632,13 @@ public class LiNaStoreClient {
                 throw new LiNaStoreConnectionException("Failed to send delete request for file: " + fileName, e);
             }
 
-            // Read response
-            int headerLen = LINA_HEADER_BASE_LENGTH + ilen;
-            byte[] response = new byte[headerLen];
+            // Read response prefix + tail
+            byte[] prefix = new byte[2];
             int totalRead = 0;
-            while (totalRead < headerLen) {
+            while (totalRead < prefix.length) {
                 int bytesRead;
                 try {
-                    bytesRead = is.read(response, totalRead, headerLen - totalRead);
+                    bytesRead = is.read(prefix, totalRead, prefix.length - totalRead);
                 } catch (IOException e) {
                     throw new LiNaStoreConnectionException("Failed to read delete response for file: " + fileName, e);
                 }
@@ -643,13 +647,23 @@ public class LiNaStoreClient {
                 }
                 totalRead += bytesRead;
             }
-            
-            if (totalRead < headerLen) {
-                throw new LiNaStoreProtocolException("Incomplete delete response received: " + totalRead + " < " + headerLen);
+            byte[] tail = new byte[(prefix[1] & 0xFF) + 8];
+            totalRead = 0;
+            while (totalRead < tail.length) {
+                int bytesRead;
+                try {
+                    bytesRead = is.read(tail, totalRead, tail.length - totalRead);
+                } catch (IOException e) {
+                    throw new LiNaStoreConnectionException("Failed to read delete response tail for file: " + fileName, e);
+                }
+                if (bytesRead == -1) {
+                    throw new LiNaStoreConnectionException("Connection closed while reading delete response tail for file: " + fileName);
+                }
+                totalRead += bytesRead;
             }
-            
-            if (response[0] != 0) {
-                throw new LiNaStoreProtocolException("Server returned error code: " + response[0] + " for file: " + fileName);
+
+            if (prefix[0] != 0) {
+                throw new LiNaStoreProtocolException("Server returned error code: " + (prefix[0] & 0xFF) + " for file: " + fileName);
             }
 
             return true;

@@ -104,4 +104,58 @@ template <typename T>
 std::vector<T> to_vector(uint64_t value, uint8_t length, bool little_endian = true);
 uint64_t to_long(std::vector<uint8_t> data, uint8_t length, bool little_endian = true);
 
+class LiNaS3Client {
+public:
+    LiNaS3Client(
+        std::string host,
+        int port,
+        std::string access_key = "",
+        std::string secret_key = "",
+        std::string region = "us-east-1"
+    );
+
+    std::string presignUrl(
+        const std::string& method,
+        const std::string& bucket,
+        const std::string& key,
+        uint64_t expires_secs = 300
+    ) const;
+    std::string putObject(const std::string& bucket, const std::string& key, const std::vector<char>& data) const;
+    std::vector<char> getObject(const std::string& bucket, const std::string& key) const;
+    void deleteObject(const std::string& bucket, const std::string& key) const;
+
+    std::string initiateMultipartUpload(const std::string& bucket, const std::string& key) const;
+    std::string uploadPart(
+        const std::string& bucket,
+        const std::string& key,
+        const std::string& upload_id,
+        uint32_t part_number,
+        const std::vector<char>& data
+    ) const;
+    std::string completeMultipartUpload(
+        const std::string& bucket,
+        const std::string& key,
+        const std::string& upload_id,
+        const std::vector<std::pair<uint32_t, std::string>>& parts
+    ) const;
+    void abortMultipartUpload(
+        const std::string& bucket,
+        const std::string& key,
+        const std::string& upload_id
+    ) const;
+    std::string uploadMultipart(
+        const std::string& bucket,
+        const std::string& key,
+        const std::vector<char>& data,
+        size_t part_size = 5 * 1024 * 1024
+    ) const;
+
+private:
+    std::string host;
+    int port;
+    std::string access_key;
+    std::string secret_key;
+    std::string region;
+};
+
 #endif // LINA_CLIENT_H

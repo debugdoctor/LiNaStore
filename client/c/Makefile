@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -Wall -Wextra -fPIC
 INCLUDES := -Isrc
 LIBS := -lssl -lcrypto
 
-SRC := src/linaclient.c src/crc32.c
+SRC := src/linaclient.c src/crc32.c src/linas3.c
 OBJ := $(SRC:.c=.o)
 
 .PHONY: all clean install

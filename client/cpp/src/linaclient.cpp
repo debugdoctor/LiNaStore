@@ -470,28 +470,24 @@ std::vector<char> LiNaClient::linaDownloadFile(std::string name, std::string buc
 
         check_sendv(send_buffers, "file download data");
 
-        size_t header_len = LINA_HEADER_BASE_LENGTH + ilen;
-        std::vector<char> header_buf(header_len);
-        check_recv(header_buf.data(), header_buf.size(), "response header");
+        char prefix_buf[2];
+        check_recv(prefix_buf, 2, "response prefix");
+        uint8_t ilen_recv = static_cast<uint8_t>(prefix_buf[1]);
+        std::vector<char> tail_buf(static_cast<size_t>(ilen_recv) + 8);
+        check_recv(tail_buf.data(), tail_buf.size(), "response header");
 
         // Check response flag first
-        if (header_buf[0] != 0)
+        if (prefix_buf[0] != 0)
         {
             std::ostringstream oss;
-            oss << "Server returned error code: " << static_cast<int>(header_buf[0]) << " for file: " << name;
+            oss << "Server returned error code: " << static_cast<int>(static_cast<uint8_t>(prefix_buf[0])) << " for file: " << name;
             throw LiNaClientException(oss.str());
         }
 
-        // Header break down
-        uint16_t p = 1; // Skip the flag byte
-        uint8_t ilen_recv = header_buf[p];
-        p += 1;
-        const uint8_t* identifier_recv_ptr = reinterpret_cast<const uint8_t*>(header_buf.data() + p);
-        p += ilen_recv;
-        const uint8_t* dlen_recv_ptr = reinterpret_cast<const uint8_t*>(header_buf.data() + p);
+        const uint8_t* identifier_recv_ptr = reinterpret_cast<const uint8_t*>(tail_buf.data());
+        const uint8_t* dlen_recv_ptr = reinterpret_cast<const uint8_t*>(tail_buf.data() + ilen_recv);
         uint32_t dlen_recv = to_long(std::vector<uint8_t>(dlen_recv_ptr, dlen_recv_ptr + 4), 4);
-        p += 4;
-        const uint8_t* checksum_recv_ptr = reinterpret_cast<const uint8_t*>(header_buf.data() + p);
+        const uint8_t* checksum_recv_ptr = reinterpret_cast<const uint8_t*>(tail_buf.data() + ilen_recv + 4);
 
         if (dlen_recv > 0)
         {
@@ -587,14 +583,15 @@ bool LiNaClient::linaDeleteFile(std::string name, std::string bucket)
 
         check_sendv(send_buffers, "file delete data");
 
-        size_t header_len = LINA_HEADER_BASE_LENGTH + ilen;
-        std::vector<char> header_buf(header_len);
-        check_recv(header_buf.data(), header_buf.size(), "response header");
+        char prefix_buf[2];
+        check_recv(prefix_buf, 2, "response prefix");
+        std::vector<char> tail_buf(static_cast<size_t>(static_cast<uint8_t>(prefix_buf[1])) + 8);
+        check_recv(tail_buf.data(), tail_buf.size(), "response header");
 
-        if (header_buf[0] != 0)
+        if (prefix_buf[0] != 0)
         {
             std::ostringstream oss;
-            oss << "Server returned error code: " << static_cast<int>(header_buf[0]) << " for file: " << name;
+            oss << "Server returned error code: " << static_cast<int>(static_cast<uint8_t>(prefix_buf[0])) << " for file: " << name;
             throw LiNaClientException(oss.str());
         }
 

@@ -528,8 +528,8 @@ LiNaResult lina_download_file(LiNaClient* client, char* name, const char* bucket
         goto cleanup;
     }
 
-    // Calculate total header length: status(1) + ilen(1) + identifier(ilen) + dlen(4) + checksum(4)
-    size_t header_len = LINA_HEADER_BASE_LENGTH + ilen;
+    // Reserve maximum header: status(1) + ilen(1) + identifier(<=255) + dlen(4) + checksum(4)
+    size_t header_len = LINA_HEADER_BASE_LENGTH + 255;
     header_buf = (char* )malloc(header_len);
     if (!header_buf) {
         snprintf(msg, MAX_MSG_LEN, "Memory allocation failed for header buffer");
@@ -561,24 +561,21 @@ LiNaResult lina_download_file(LiNaClient* client, char* name, const char* bucket
         goto cleanup;
     }
 
-    // Receive header first
-    if(!recv_all(client->sock, header_buf, header_len)) {
+    // Receive prefix (status + ilen) first, then tail (identifier + dlen + checksum)
+    if (!recv_all(client->sock, header_buf, 2)) {
         snprintf(msg, MAX_MSG_LEN, "Connection closed while receiving response header");
         goto cleanup;
     }
-    
-    // Check status byte (first byte)
-    if (header_buf[0] != 0) {
-        snprintf(msg, MAX_MSG_LEN, "Server returned error code: %d", header_buf[0]);
+    uint8_t ilen_recv = (uint8_t)header_buf[1];
+    size_t dlen_offset = 2 + (size_t)ilen_recv;
+    if (!recv_all(client->sock, header_buf + 2, (size_t)ilen_recv + 8)) {
+        snprintf(msg, MAX_MSG_LEN, "Connection closed while receiving response header tail");
         goto cleanup;
     }
-    
-    // Parse header: status(1) + ilen(1) + identifier(ilen) + dlen(4) + checksum(4)
-    uint8_t ilen_recv = (uint8_t)header_buf[1];
-    size_t dlen_offset = 2 + ilen_recv;
-    if (header_len < dlen_offset + 8)
-    {
-        snprintf(msg, MAX_MSG_LEN, "Invalid response header length");
+
+    // Check status byte (first byte)
+    if (header_buf[0] != 0) {
+        snprintf(msg, MAX_MSG_LEN, "Server returned error code: %d", (uint8_t)header_buf[0]);
         goto cleanup;
     }
 
@@ -710,8 +707,8 @@ LiNaResult lina_delete_file(LiNaClient *client, char *name, const char* bucket)
         goto cleanup;
     }
 
-    // Calculate total header length: status(1) + ilen(1) + identifier(ilen) + dlen(4) + checksum(4)
-    size_t header_len = LINA_HEADER_BASE_LENGTH + ilen;
+    // Reserve maximum header: status(1) + ilen(1) + identifier(<=255) + dlen(4) + checksum(4)
+    size_t header_len = LINA_HEADER_BASE_LENGTH + 255;
     header_buf = (char* )malloc(header_len);
     if (!header_buf) {
         snprintf(msg, MAX_MSG_LEN, "Memory allocation failed for header buffer");
@@ -743,21 +740,17 @@ LiNaResult lina_delete_file(LiNaClient *client, char *name, const char* bucket)
         goto cleanup;
     }
     
-    if((sock_status = recv(client->sock, header_buf, header_len, 0)) <= 0) {
-        if (sock_status == 0) {
-            snprintf(msg, MAX_MSG_LEN, "Connection closed while receiving response");
-        } else {
-            #ifdef _WIN32
-                snprintf(msg, MAX_MSG_LEN, "Winsock error: %d", WSAGetLastError());
-            #else
-                snprintf(msg, MAX_MSG_LEN, "errno: %d", errno);
-            #endif
-        }
+    if (!recv_all(client->sock, header_buf, 2)) {
+        snprintf(msg, MAX_MSG_LEN, "Connection closed while receiving response");
+        goto cleanup;
+    }
+    if (!recv_all(client->sock, header_buf + 2, (size_t)(uint8_t)header_buf[1] + 8)) {
+        snprintf(msg, MAX_MSG_LEN, "Connection closed while receiving response header");
         goto cleanup;
     }
     
     if (header_buf[0] != 0) {
-        snprintf(msg, MAX_MSG_LEN, "Server returned error code: %d", header_buf[0]);
+        snprintf(msg, MAX_MSG_LEN, "Server returned error code: %d", (uint8_t)header_buf[0]);
         goto cleanup;
     }
     
@@ -1059,13 +1052,9 @@ void lina_free_handshake_result(HandshakeResult* result)
 
 void lina_free_result(LiNaResult* result)
 {
-    if (result) {
-        if (result->payload.data) {
-            free(result->payload.data);
-        }
-        if (result->payload.message) {
-            free(result->payload.message);
-        }
+    if (result && result->payload.data) {
+        free(result->payload.data);
+        result->payload.data = NULL;
     }
 }
 

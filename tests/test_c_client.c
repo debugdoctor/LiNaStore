@@ -37,7 +37,7 @@ int test_upload(LiNaClient *client) {
     const char *test_data = TEST_DATA;
     size_t data_len = strlen(test_data);
     
-    LiNaResult res = lina_upload_file(client, (char*)TEST_FILE_NAME, (char*)test_data, data_len, LINA_WRITE);
+    LiNaResult res = lina_upload_file(client, (char*)TEST_FILE_NAME, (char*)test_data, data_len, LINA_WRITE, NULL);
     if (res.status) {
         printf("[PASS] Upload successful (%zu bytes)\n", data_len);
         lina_free_result(&res);
@@ -52,7 +52,7 @@ int test_upload(LiNaClient *client) {
 int test_download(LiNaClient *client) {
     printf("[TEST] Testing file download...\n");
     
-    LiNaResult res = lina_download_file(client, (char*)TEST_FILE_NAME);
+    LiNaResult res = lina_download_file(client, (char*)TEST_FILE_NAME, NULL);
     if (res.status && res.payload.data != NULL) {
         size_t downloaded = strlen(res.payload.data);
         printf("[PASS] Download successful (%zu bytes)\n", downloaded);
@@ -75,7 +75,7 @@ int test_download(LiNaClient *client) {
 int test_delete(LiNaClient *client) {
     printf("[TEST] Testing file deletion...\n");
     
-    LiNaResult res = lina_delete_file(client, (char*)TEST_FILE_NAME);
+    LiNaResult res = lina_delete_file(client, (char*)TEST_FILE_NAME, NULL);
     if (res.status) {
         printf("[PASS] Delete successful\n");
         lina_free_result(&res);
@@ -94,7 +94,7 @@ int test_upload_with_cover(LiNaClient *client) {
     size_t data_len = strlen(test_data);
     
     // First upload
-    LiNaResult res_first = lina_upload_file(client, "test_cover_c.txt", (char*)test_data, data_len, LINA_WRITE);
+    LiNaResult res_first = lina_upload_file(client, "test_cover_c.txt", (char*)test_data, data_len, LINA_WRITE, NULL);
     if (!res_first.status) {
         fprintf(stderr, "[FAIL] Initial upload failed\n");
         lina_free_result(&res_first);
@@ -104,12 +104,12 @@ int test_upload_with_cover(LiNaClient *client) {
     
     // Second upload with cover flag
     const char *new_data = "New content to overwrite.";
-    LiNaResult res_second = lina_upload_file(client, "test_cover_c.txt", (char*)new_data, strlen(new_data), LINA_WRITE | LINA_COVER);
+    LiNaResult res_second = lina_upload_file(client, "test_cover_c.txt", (char*)new_data, strlen(new_data), LINA_WRITE | LINA_COVER, NULL);
     if (res_second.status) {
         printf("[PASS] Upload with cover flag successful\n");
         
         // Cleanup
-        LiNaResult res_del = lina_delete_file(client, "test_cover_c.txt");
+        LiNaResult res_del = lina_delete_file(client, "test_cover_c.txt", NULL);
         lina_free_result(&res_del);
         lina_free_result(&res_second);
         return 0;
@@ -123,6 +123,7 @@ int test_upload_with_cover(LiNaClient *client) {
 int main(int argc, char *argv[]) {
     const char *host = argc > 1 ? argv[1] : "127.0.0.1";
     int port = argc > 2 ? atoi(argv[2]) : 8096;
+    int s3_port = argc > 3 ? atoi(argv[3]) : 0;
     
     printf("\n");
     printf("═══════════════════════════════════════════════════════════════\n");
@@ -176,6 +177,46 @@ int main(int argc, char *argv[]) {
     }
     
     lina_client_cleanup(client);
+
+    if (s3_port > 0) {
+        printf("[TEST] Testing C S3 multipart upload & presign...\n");
+        LiNaS3Client *s3 = lina_s3_client_init(host, s3_port, NULL, NULL, NULL);
+        const size_t mp_len = 128 * 1024 + 9;
+        char *mp_data = (char*)malloc(mp_len);
+        for (size_t i = 0; i < mp_len; ++i) mp_data[i] = (char)(i & 0xFF);
+        LiNaResult mpr = lina_s3_multipart_upload(s3, "cbkt", "mp.bin", mp_data, mp_len, 64 * 1024);
+        if (!mpr.status) {
+            fprintf(stderr, "[FAIL] C S3 multipart failed: %s\n", mpr.payload.message ? mpr.payload.message : "unknown");
+            tests_failed++;
+        } else {
+            LiNaS3GetResult gr = lina_s3_get_object(s3, "cbkt", "mp.bin");
+            if (gr.status && gr.data_len == mp_len && memcmp(gr.data, mp_data, mp_len) == 0) {
+                printf("[PASS] C S3 multipart upload & download verified (%zu bytes)\n", gr.data_len);
+                tests_passed++;
+            } else {
+                fprintf(stderr, "[FAIL] C S3 multipart content mismatch\n");
+                tests_failed++;
+            }
+            lina_s3_free_get_result(&gr);
+            LiNaResult dr = lina_s3_delete_object(s3, "cbkt", "mp.bin");
+            lina_free_result(&dr);
+        }
+        lina_free_result(&mpr);
+        free(mp_data);
+        lina_s3_client_cleanup(s3);
+
+        LiNaS3Client *signer = lina_s3_client_init(host, s3_port, "ak", "sk", "us-east-1");
+        char *url = lina_s3_presign_url(signer, "GET", "cbkt", "mp.bin", 120);
+        if (url && strstr(url, "X-Amz-Signature=") != NULL) {
+            printf("[PASS] C S3 presign URL generated\n");
+            tests_passed++;
+        } else {
+            fprintf(stderr, "[FAIL] C S3 presign URL failed\n");
+            tests_failed++;
+        }
+        free(url);
+        lina_s3_client_cleanup(signer);
+    }
 
 summary:
     printf("\n");

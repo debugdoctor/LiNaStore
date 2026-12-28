@@ -19,12 +19,13 @@ class TestRunner {
 private:
     std::string host;
     int port;
+    int s3_port;
     int tests_passed;
     int tests_failed;
     
 public:
-    TestRunner(const std::string& h, int p) 
-        : host(h), port(p), tests_passed(0), tests_failed(0) {}
+    TestRunner(const std::string& h, int p, int sp = 0) 
+        : host(h), port(p), s3_port(sp), tests_passed(0), tests_failed(0) {}
     
     void run_all() {
         std::cout << "\n";
@@ -38,6 +39,9 @@ public:
         test_download();
         test_upload_with_cover();
         test_delete();
+        if (s3_port > 0) {
+            test_s3_multipart_and_presign();
+        }
         
         print_summary();
     }
@@ -163,6 +167,35 @@ public:
             tests_failed++;
         }
     }
+
+    void test_s3_multipart_and_presign() {
+        std::cout << "[TEST] Testing C++ S3 multipart upload & presign...\n";
+        try {
+            LiNaS3Client s3(host, s3_port);
+            std::vector<char> data(128 * 1024 + 11);
+            for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>((i * 7) & 0xFF);
+            s3.uploadMultipart("cppbkt", "mp.bin", data, 64 * 1024);
+            auto got = s3.getObject("cppbkt", "mp.bin");
+            if (got != data) {
+                std::cerr << "[FAIL] C++ S3 multipart content mismatch\n";
+                tests_failed++;
+            } else {
+                s3.deleteObject("cppbkt", "mp.bin");
+                LiNaS3Client signer(host, s3_port, "ak", "sk");
+                std::string url = signer.presignUrl("GET", "cppbkt", "mp.bin", 120);
+                if (url.find("X-Amz-Signature=") == std::string::npos) {
+                    std::cerr << "[FAIL] C++ S3 presign URL invalid\n";
+                    tests_failed++;
+                } else {
+                    std::cout << "[PASS] C++ S3 multipart & presign passed\n";
+                    tests_passed++;
+                }
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[FAIL] C++ S3 exception: " << e.what() << "\n";
+            tests_failed++;
+        }
+    }
     
     void print_summary() {
         std::cout << "\n";
@@ -201,8 +234,9 @@ int main(int argc, char* argv[]) {
     
     std::string host = argc > 1 ? argv[1] : "127.0.0.1";
     int port = argc > 2 ? std::atoi(argv[2]) : 8096;
+    int s3_port = argc > 3 ? std::atoi(argv[3]) : 0;
     
-    TestRunner runner(host, port);
+    TestRunner runner(host, port, s3_port);
     runner.run_all();
     
     return runner.get_exit_code();

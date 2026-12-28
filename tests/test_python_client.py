@@ -19,6 +19,7 @@ try:
         LiNaStoreProtocolError,
         LiNaStoreChecksumError,
     )
+    from s3_client import LiNaS3Client, LiNaS3Error
 except Exception as exc:  # pragma: no cover - import error path
     print(f"Failed to import LiNaStore python client: {exc}")
     print("Expected file: client/python/lina_client.py")
@@ -102,6 +103,12 @@ def parse_args() -> argparse.Namespace:
         default=5,
         help="Socket timeout in seconds",
     )
+    parser.add_argument(
+        "--s3-port",
+        type=int,
+        default=0,
+        help="Optional S3 port to test S3 multipart upload and presigning",
+    )
 
     return parser.parse_args()
 
@@ -183,9 +190,28 @@ def main() -> int:
             LiNaStoreConnectionError,
             LiNaStoreProtocolError,
             LiNaStoreChecksumError,
+            LiNaS3Error,
             AssertionError,
         ) as exc:
             print(f"[{label}] FAILED: {exc}")
+            return 1
+
+    if args.s3_port > 0:
+        try:
+            s3 = LiNaS3Client(args.host, args.s3_port)
+            payload = os.urandom(128 * 1024 + 17)
+            key = f"py-mp-{uuid.uuid4().hex}.bin"
+            s3.upload_multipart("pybkt", key, payload, part_size=64 * 1024)
+            got = s3.get_object("pybkt", key)
+            assert got == payload, f"S3 multipart mismatch: {len(got)} vs {len(payload)}"
+            s3.delete_object("pybkt", key)
+
+            signer = LiNaS3Client(args.host, args.s3_port, access_key="ak", secret_key="sk")
+            url = signer.presign_url("GET", "pybkt", key, expires_secs=120)
+            assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url and "X-Amz-Signature=" in url
+            print("[s3] multipart upload & presign url ok")
+        except (LiNaS3Error, AssertionError, Exception) as exc:
+            print(f"[s3] FAILED: {exc}")
             return 1
 
     print("All scenarios passed")

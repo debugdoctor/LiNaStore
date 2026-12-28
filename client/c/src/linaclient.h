@@ -98,4 +98,91 @@ void lina_client_cleanup(LiNaClient* client);
 // Utility functions
 uint8_t* to_array(uint64_t value, uint8_t length, bool little_endian);
 uint64_t to_long(char* data, uint8_t length, bool little_endian);
+
+// S3 HTTP / Multipart Upload / AWS SigV4 Presigned URL client
+typedef struct LiNaS3Client {
+    char* host;
+    int port;
+    char* access_key;
+    char* secret_key;
+    char* region;
+} LiNaS3Client;
+
+typedef struct LiNaS3GetResult {
+    bool status;
+    char* data;
+    size_t data_len;
+    char* message;
+} LiNaS3GetResult;
+
+LiNaS3Client* lina_s3_client_init(
+    const char* host,
+    int port,
+    const char* access_key,
+    const char* secret_key,
+    const char* region
+);
+void lina_s3_client_cleanup(LiNaS3Client* client);
+char* lina_s3_presign_url(
+    const LiNaS3Client* client,
+    const char* method,
+    const char* bucket,
+    const char* key,
+    uint64_t expires_secs
+);
+LiNaResult lina_s3_put_object(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key,
+    const char* data,
+    size_t data_len
+);
+LiNaS3GetResult lina_s3_get_object(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key
+);
+void lina_s3_free_get_result(LiNaS3GetResult* res);
+LiNaResult lina_s3_delete_object(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key
+);
+LiNaResult lina_s3_initiate_multipart(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key
+);
+LiNaResult lina_s3_upload_part(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key,
+    const char* upload_id,
+    uint32_t part_number,
+    const char* data,
+    size_t data_len
+);
+LiNaResult lina_s3_complete_multipart(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key,
+    const char* upload_id,
+    const uint32_t* part_numbers,
+    const char** etags,
+    size_t part_count
+);
+LiNaResult lina_s3_abort_multipart(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key,
+    const char* upload_id
+);
+LiNaResult lina_s3_multipart_upload(
+    const LiNaS3Client* client,
+    const char* bucket,
+    const char* key,
+    const char* data,
+    size_t data_len,
+    size_t part_size
+);
 #endif

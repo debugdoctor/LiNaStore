@@ -16,12 +16,14 @@ public class TestRunner {
     
     private String host;
     private int port;
+    private int s3Port;
     private int testsPassed = 0;
     private int testsFailed = 0;
     
-    public TestRunner(String host, int port) {
+    public TestRunner(String host, int port, int s3Port) {
         this.host = host;
         this.port = port;
+        this.s3Port = s3Port;
     }
     
     public void runAll() {
@@ -37,6 +39,9 @@ public class TestRunner {
         testDownload();
         testUploadWithCover();
         testDelete();
+        if (s3Port > 0) {
+            testS3MultipartAndPresign();
+        }
         
         printSummary();
     }
@@ -158,6 +163,35 @@ public class TestRunner {
             testsFailed++;
         }
     }
+
+    private void testS3MultipartAndPresign() {
+        System.out.println("[TEST] Testing Java S3 multipart upload & presign...");
+        try {
+            LiNaS3Client s3 = new LiNaS3Client(host, s3Port);
+            byte[] data = new byte[128 * 1024 + 19];
+            for (int i = 0; i < data.length; i++) data[i] = (byte) (i * 13);
+            s3.uploadMultipart("javabkt", "mp.bin", data, 64 * 1024);
+            byte[] got = s3.getObject("javabkt", "mp.bin");
+            if (!java.util.Arrays.equals(data, got)) {
+                System.err.println("[FAIL] Java S3 multipart content mismatch");
+                testsFailed++;
+            } else {
+                s3.deleteObject("javabkt", "mp.bin");
+                LiNaS3Client signer = new LiNaS3Client(host, s3Port, "ak", "sk");
+                String url = signer.presignUrl("GET", "javabkt", "mp.bin", 120);
+                if (!url.contains("X-Amz-Signature=")) {
+                    System.err.println("[FAIL] Java S3 presign URL invalid");
+                    testsFailed++;
+                } else {
+                    System.out.println("[PASS] Java S3 multipart & presign passed");
+                    testsPassed++;
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[FAIL] Java S3 exception: " + e.getMessage());
+            testsFailed++;
+        }
+    }
     
     private void printSummary() {
         System.out.println();
@@ -191,8 +225,9 @@ public class TestRunner {
         
         String host = args.length > 0 ? args[0] : "127.0.0.1";
         int port = args.length > 1 ? Integer.parseInt(args[1]) : 8096;
+        int s3Port = args.length > 2 ? Integer.parseInt(args[2]) : 0;
         
-        TestRunner runner = new TestRunner(host, port);
+        TestRunner runner = new TestRunner(host, port, s3Port);
         runner.runAll();
         
         System.exit(runner.getExitCode());

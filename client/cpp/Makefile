@@ -3,7 +3,7 @@ CXXFLAGS ?= -O2 -Wall -Wextra -fPIC -std=c++17
 INCLUDES := -Isrc
 LIBS := -lssl -lcrypto
 
-SRC := src/linaclient.cpp src/crc32.cpp src/token_management.cpp
+SRC := src/linaclient.cpp src/crc32.cpp src/token_management.cpp src/linas3.cpp
 OBJ := $(SRC:.cpp=.o)
 
 .PHONY: all clean install
