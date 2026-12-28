@@ -15,8 +15,6 @@ use std::time::Duration;
 use tracing::{Level, event};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
-use crate::shutdown::Shutdown;
-
 /// Initialize logging with file output
 fn init_logging(log_dir: &str) -> Result<()> {
     // Create log directory if it doesn't exist
@@ -98,6 +96,31 @@ fn daemonize() -> Result<()> {
     ))
 }
 
+/// Wait for an interrupt (SIGINT) or a container stop request (SIGTERM).
+///
+/// Inside a container this process is PID 1, and the kernel drops signals
+/// without an installed handler, so SIGTERM must be hooked explicitly or
+/// `docker stop` falls through to the 10-second SIGKILL grace period.
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())
+            .context("Failed to install SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res.context("Failed to listen for Ctrl+C")?,
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("Failed to listen for Ctrl+C")?;
+    }
+    Ok(())
+}
+
 pub async fn run_server(log_dir: Option<String>, daemon: bool) -> Result<()> {
     if daemon {
         daemonize()?;
@@ -131,35 +154,12 @@ pub async fn run_server(log_dir: Option<String>, daemon: bool) -> Result<()> {
 
     let current_path = std::path::Path::new(&current_dir);
 
-    // Initialize bucket mapper
-    if let Err(e) = crate::mapper::init_mapper(current_path).await {
-        event!(tracing::Level::ERROR, "Failed to initialize bucket mapper: {:?}", e);
-        return Err(crate::error::err_msg(format!("Bucket mapper init failed: {}", e)));
-    }
-    event!(tracing::Level::INFO, "Bucket mapper initialized");
-
-    // Initialize Shutdown Manager
-    let shutdown_state = Shutdown::get_instance();
-
-    // Initialize the order queue
-    crate::conveyer::ConveyQueue::init();
-    event!(tracing::Level::INFO, "Message queue initialized");
-
-    // Initialize database
-    let env_vars = crate::vars::EnvVar::get_instance();
-    env_vars.validate()?;
-    let db_conn = Arc::new(crate::db::get_db_connection(&env_vars.db_url).await?);
-    event!(tracing::Level::INFO, "Database initialized");
-
-    // Initialize auth manager with database connection
-    crate::auth::init_auth_manager(Some(db_conn.clone()));
-    event!(
-        tracing::Level::INFO,
-        "Auth manager initialized with database"
-    );
+    // Build the shared application state (config, DB, auth, mapper, queue, shutdown).
+    let state = crate::state::AppState::init(current_path).await?;
+    event!(tracing::Level::INFO, "Application state initialized");
 
     // Initialize admin user if password protection is enabled
-    if let Err(e) = crate::auth::init_admin_user(&db_conn).await {
+    if let Err(e) = crate::auth::init_admin_user(&state.db, &state.env).await {
         event!(
             tracing::Level::ERROR,
             "Failed to initialize admin user: {:?}",
@@ -169,66 +169,80 @@ pub async fn run_server(log_dir: Option<String>, daemon: bool) -> Result<()> {
     }
 
     // Spawn session cleanup task
+    let cleanup_auth = Arc::clone(&state.auth);
+    let cleanup_shutdown = Arc::clone(&state.cleanup_shutdown);
     let mut cleanup_handle = tokio::task::spawn(async move {
-        crate::auth::cleanup_expired_sessions().await;
+        crate::auth::cleanup_expired_sessions(cleanup_auth, cleanup_shutdown).await;
     });
 
+    let porter_state = Arc::clone(&state);
     let mut porter_handle = tokio::task::spawn(async move {
-        crate::porter::porter(&current_dir).await;
+        crate::porter::porter(porter_state).await;
     });
 
+    let front_state = Arc::clone(&state);
     let mut front_handle = tokio::task::spawn(async move {
-        crate::front::front().await;
+        crate::front::front(front_state).await;
     });
 
-    // Graceful shutdown
-    let shutdown_signal = tokio::signal::ctrl_c();
-    tokio::pin!(shutdown_signal);
-
-    match shutdown_signal.await {
-        Ok(()) => {
-            event!(tracing::Level::INFO, "Graceful shutdown");
-            shutdown_state.shutdown();
-        }
+    // Graceful shutdown (Ctrl+C in a terminal, or SIGTERM from `docker stop`).
+    // Ordered drain: front → porter → DbExecutor.
+    match wait_for_shutdown_signal().await {
+        Ok(()) => event!(tracing::Level::INFO, "Graceful shutdown requested"),
         Err(e) => event!(tracing::Level::ERROR, "Shutdown signal error: {:?}", e),
     }
 
     let shutdown_timeout = Duration::from_secs(5);
 
-    if tokio::time::timeout(shutdown_timeout, &mut porter_handle)
-        .await
-        .is_err()
-    {
-        event!(
+    // Session cleanup is independent of the request pipeline.
+    state.cleanup_shutdown.shutdown();
+
+    // 1. Front: stop accepting, close idle connections, wait for in-flight requests.
+    state.front_shutdown.shutdown();
+    stop_task("front", &mut front_handle, shutdown_timeout).await;
+
+    // 2. Porter: stop consuming orders and drain active workers.
+    state.porter_shutdown.shutdown();
+    stop_task("porter", &mut porter_handle, shutdown_timeout).await;
+
+    // 3. DbExecutor: finish pending metadata work and exit.
+    match tokio::time::timeout(shutdown_timeout, state.store.shutdown()).await {
+        Ok(Ok(())) => event!(tracing::Level::INFO, "[shutdown] DbExecutor stopped"),
+        Ok(Err(e)) => event!(
+            tracing::Level::ERROR,
+            "[shutdown] DbExecutor shutdown error: {}",
+            e
+        ),
+        Err(_) => event!(
             tracing::Level::WARN,
-            "Porter did not shut down in time, aborting"
-        );
-        porter_handle.abort();
+            "[shutdown] DbExecutor did not stop in time"
+        ),
     }
 
-    if tokio::time::timeout(shutdown_timeout, &mut front_handle)
-        .await
-        .is_err()
-    {
-        event!(
-            tracing::Level::WARN,
-            "Front did not shut down in time, aborting"
-        );
-        front_handle.abort();
-    }
-
-    if tokio::time::timeout(shutdown_timeout, &mut cleanup_handle)
-        .await
-        .is_err()
-    {
-        event!(
-            tracing::Level::WARN,
-            "Session cleanup did not shut down in time, aborting"
-        );
-        cleanup_handle.abort();
-    }
+    stop_task("session cleanup", &mut cleanup_handle, shutdown_timeout).await;
 
     Ok(())
+}
+
+/// Wait for a spawned stage task to finish, aborting it after `timeout`.
+async fn stop_task(name: &str, handle: &mut tokio::task::JoinHandle<()>, timeout: Duration) {
+    match tokio::time::timeout(timeout, &mut *handle).await {
+        Ok(Ok(())) => event!(tracing::Level::INFO, "[shutdown] {} stopped", name),
+        Ok(Err(e)) => event!(
+            tracing::Level::ERROR,
+            "[shutdown] {} task failed: {}",
+            name,
+            e
+        ),
+        Err(_) => {
+            event!(
+                tracing::Level::WARN,
+                "[shutdown] {} did not stop in time, aborting",
+                name
+            );
+            handle.abort();
+        }
+    }
 }
 
 /// Handle stop command

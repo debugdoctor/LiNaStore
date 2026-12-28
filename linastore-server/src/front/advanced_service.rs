@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{Level, event, instrument};
 use uuid::Uuid;
@@ -8,15 +8,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PAYLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
-use crate::vars;
 use crate::{
-    auth::{
-        HandshakeStatus, decrypt_with_token, extract_password, extract_username, get_auth_manager,
-        get_handshake_rate_limiter,
-    },
-    conveyer::{AdmissionError, ConveyQueue},
+    auth::{HandshakeStatus, decrypt_with_token, extract_password, extract_username},
+    conveyer::AdmissionError,
     dtos::{Behavior, LiNaProtocol, Op, OrderRequest, ResponseStream, Status},
-    shutdown::Shutdown,
+    state::AppState,
 };
 
 async fn write_error_response<T: AsyncWriteExt + Unpin>(
@@ -68,9 +64,8 @@ impl LiNaProtocol {
     async fn parse_protocol_header<T: AsyncReadExt + Unpin>(
         &mut self,
         stream: &mut T,
+        max_payload_size: usize,
     ) -> Result<(), ProtocolReadError> {
-        let envars = vars::EnvVar::get_instance();
-
         self.flags = match stream.read_u8().await {
             Ok(flags) => flags,
             Err(err) => return Err(ProtocolReadError::from_io("Failed to read flag", err)),
@@ -100,7 +95,7 @@ impl LiNaProtocol {
         // Read data length (dlen - u32)
         self.payload.dlen = match stream.read_u32_le().await {
             Ok(dlen) => {
-                if dlen > envars.max_payload_size as u32 {
+                if dlen > max_payload_size as u32 {
                     return Err(ProtocolReadError::Other("Payload too large".to_string()));
                 }
                 dlen
@@ -199,18 +194,17 @@ async fn stream_plain_put<T: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut T,
     message: LiNaProtocol,
     log_id: &str,
+    state: &AppState,
 ) -> bool {
     let (bucket, key) = split_identifier(&message.payload.identifier);
     let suggested = Uuid::new_v4().to_string();
-    let internal_name = match crate::mapper::get_mapper() {
-        Some(mapper) => mapper
-            .register(&bucket, &key, &suggested)
-            .await
-            .unwrap_or(suggested),
-        None => suggested,
-    };
+    let internal_name = state
+        .mapper
+        .register(&bucket, &key, &suggested)
+        .await
+        .unwrap_or(suggested);
     let expected_len = message.payload.dlen as usize;
-    let con_queue = ConveyQueue::get_instance();
+    let con_queue = &state.queue;
     // Hold the in-flight permit for the whole request; released on return.
     let _permit = match con_queue.acquire_permit().await {
         Ok(permit) => permit,
@@ -288,21 +282,40 @@ async fn stream_plain_put<T: AsyncReadExt + AsyncWriteExt + Unpin>(
 async fn waitress<T: AsyncReadExt + AsyncWriteExt + Unpin + std::fmt::Debug>(
     mut stream: T,
     peer_addr: SocketAddr,
+    state: Arc<AppState>,
 ) {
     let log_id = Uuid::new_v4().to_string();
 
-    let auth_manager = get_auth_manager();
+    let auth_manager = &state.auth;
     let auth_required = auth_manager.is_password_enabled();
 
     // Loop to handle multiple requests on the same connection
     loop {
+        if state.front_shutdown.is_shutdown() {
+            event!(
+                Level::INFO,
+                "[waitress {}] Shutdown requested, closing connection",
+                &log_id
+            );
+            return;
+        }
+
         let mut message = LiNaProtocol::new();
-        match tokio::time::timeout(
-            super::net::HEADER_READ_TIMEOUT,
-            message.parse_protocol_header(&mut stream),
-        )
-        .await
-        {
+        let header_result = tokio::select! {
+            res = tokio::time::timeout(
+                super::net::HEADER_READ_TIMEOUT,
+                message.parse_protocol_header(&mut stream, state.env.max_payload_size),
+            ) => res,
+            _ = state.front_shutdown.wait() => {
+                event!(
+                    Level::INFO,
+                    "[waitress {}] Shutdown requested, closing idle connection",
+                    &log_id
+                );
+                return;
+            }
+        };
+        match header_result {
             Ok(Ok(())) => {}
             Ok(Err(ProtocolReadError::Disconnected)) => {
                 event!(Level::INFO, "[waitress {}] Client disconnected", &log_id);
@@ -335,7 +348,7 @@ async fn waitress<T: AsyncReadExt + AsyncWriteExt + Unpin + std::fmt::Debug>(
         // bytes are read. A full payload channel applies TCP backpressure to
         // both old single-write clients and new chunked clients.
         if op == Op::Write && !auth_required {
-            if !stream_plain_put(&mut stream, message, &log_id).await {
+            if !stream_plain_put(&mut stream, message, &log_id, &state).await {
                 return;
             }
             continue;
@@ -358,7 +371,7 @@ async fn waitress<T: AsyncReadExt + AsyncWriteExt + Unpin + std::fmt::Debug>(
         if op == Op::Auth {
             // Per-IP rate limit BEFORE doing any password work, so a flood of
             // bad handshakes can't burn CPU on Argon2 verifications.
-            let rate_limiter = get_handshake_rate_limiter();
+            let rate_limiter = &state.rate_limiter;
             let peer_ip = peer_addr.ip();
             if !rate_limiter.check(peer_ip) {
                 event!(
@@ -607,42 +620,35 @@ async fn waitress<T: AsyncReadExt + AsyncWriteExt + Unpin + std::fmt::Debug>(
             (crate::mapper::DEFAULT_BUCKET.to_string(), k)
         };
 
+
         let resolved_identifier = match op {
             Op::Write => {
                 // Get-or-create the key's canonical name so overwrites version
                 // in place instead of leaking an orphaned link + blob.
                 let suggested = Uuid::new_v4().to_string();
-                let internal_name = match crate::mapper::get_mapper() {
-                    Some(m) => m.register(&bucket, &key, &suggested).await.unwrap_or(suggested),
-                    None => suggested,
-                };
+                let internal_name = state
+                    .mapper
+                    .register(&bucket, &key, &suggested)
+                    .await
+                    .unwrap_or(suggested);
                 Bytes::from(internal_name)
             }
-            _ => {
-                match crate::mapper::get_mapper() {
-                    Some(m) => match m.resolve(&bucket, &key).await {
-                        Ok(Some(internal)) => Bytes::from(internal),
-                        _ => {
-                            event!(
-                                Level::ERROR,
-                                "[waitress {}] Bucket mapping not found: {}/{}",
-                                &log_id, &bucket, &key
-                            );
-                            write_error_response(&mut stream, &log_id, Status::FileNotFound, None).await;
-                            return;
-                        }
-                    },
-                    None => {
-                        event!(Level::ERROR, "[waitress {}] Mapper unavailable", &log_id);
-                        write_error_response(&mut stream, &log_id, Status::InternalError, None).await;
-                        return;
-                    }
+            _ => match state.mapper.resolve(&bucket, &key).await {
+                Ok(Some(internal)) => Bytes::from(internal),
+                _ => {
+                    event!(
+                        Level::ERROR,
+                        "[waitress {}] Bucket mapping not found: {}/{}",
+                        &log_id, &bucket, &key
+                    );
+                    write_error_response(&mut stream, &log_id, Status::FileNotFound, None).await;
+                    return;
                 }
-            }
+            },
         };
 
         let is_put = matches!(behavior, Behavior::PutFile);
-        let con_queue = ConveyQueue::get_instance();
+        let con_queue = &state.queue;
         // Hold the in-flight permit until this request is answered; it is
         // released at the end of this loop iteration.
         let _permit = match con_queue.acquire_permit().await {
@@ -743,7 +749,7 @@ async fn waitress<T: AsyncReadExt + AsyncWriteExt + Unpin + std::fmt::Debug>(
 }
 
 #[instrument(skip_all)]
-pub async fn run_advanced_server(addr: &str) {
+pub async fn run_advanced_server(addr: &str, state: Arc<AppState>) {
     event!(Level::INFO, "Waitress starting");
 
     let listener = match super::net::bind_listener(addr) {
@@ -754,7 +760,8 @@ pub async fn run_advanced_server(addr: &str) {
         }
     };
 
-    let shutdown_status = Shutdown::get_instance();
+    let shutdown_status = Arc::clone(&state.front_shutdown);
+    let mut connections = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -771,11 +778,24 @@ pub async fn run_advanced_server(addr: &str) {
                     }
                 };
 
-                tokio::task::spawn(async move {
+                let conn_state = Arc::clone(&state);
+                connections.spawn(async move {
                     super::net::tune_stream(&stream);
-                    waitress(stream, addr).await;
+                    waitress(stream, addr, conn_state).await;
                 });
             }
+            Some(res) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = res {
+                    event!(Level::ERROR, "Advanced connection task failed: {:?}", err);
+                }
+            }
+        }
+    }
+
+    // Front drained: wait for in-flight requests/connections to finish.
+    while let Some(res) = connections.join_next().await {
+        if let Err(err) = res {
+            event!(Level::ERROR, "Advanced connection task failed: {:?}", err);
         }
     }
 }

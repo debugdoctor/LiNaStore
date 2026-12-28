@@ -1,17 +1,5 @@
-mod auth;
-mod conveyer;
-mod db;
-mod dtos;
-mod error;
-mod front;
-mod mapper;
-mod porter;
-mod shutdown;
-mod utils;
-mod vars;
-
-use clap::{Parser, Subcommand, CommandFactory};
-use crate::error::Result;
+use clap::{CommandFactory, Parser, Subcommand};
+use linastore_server::{error::Result, utils};
 
 /// LiNaStore Server CLI
 #[derive(Parser)]
@@ -55,8 +43,6 @@ async fn main() -> Result<()> {
 
     match &cli.command {
         Some(ServerCommands::Start(args)) => {
-            // Write PID file
-            // Run the server
             utils::run_server(args.log_dir.clone(), !args.foreground).await
         }
         Some(ServerCommands::Stop(args)) => utils::handle_stop(args.force),

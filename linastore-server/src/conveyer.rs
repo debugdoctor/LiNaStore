@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -18,25 +18,15 @@ pub struct ConveyQueue {
     in_flight: Arc<Semaphore>,
 }
 
-static INSTANCE: OnceLock<Arc<ConveyQueue>> = OnceLock::new();
-
 impl ConveyQueue {
-    pub fn init() {
-        let _ = Self::get_instance();
-    }
-
-    pub fn get_instance() -> Arc<ConveyQueue> {
-        INSTANCE
-            .get_or_init(|| {
-                let capacity = in_flight_limit().max(1);
-                let (orders, pending) = mpsc::channel(capacity);
-                Arc::new(ConveyQueue {
-                    orders,
-                    pending: Mutex::new(Some(pending)),
-                    in_flight: Arc::new(Semaphore::new(in_flight_limit())),
-                })
-            })
-            .clone()
+    pub fn new() -> Self {
+        let capacity = in_flight_limit().max(1);
+        let (orders, pending) = mpsc::channel(capacity);
+        ConveyQueue {
+            orders,
+            pending: Mutex::new(Some(pending)),
+            in_flight: Arc::new(Semaphore::new(capacity)),
+        }
     }
 
     pub fn take_orders(&self) -> Option<mpsc::Receiver<OrderRequest>> {

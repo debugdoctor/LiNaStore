@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, Instant};
 use tracing::{Level, event};
 use uuid::Uuid;
@@ -170,12 +170,13 @@ pub struct AuthManager {
 
 impl AuthManager {
     /// Create a new AuthManager with database support
-    pub fn new(db_conn: Option<Arc<DbConnection>>) -> Self {
-        let env = EnvVar::get_instance();
-        let auth_required = env.auth_required;
-
+    pub fn new(
+        db_conn: Option<Arc<DbConnection>>,
+        auth_required: bool,
+        admin_password: Option<&str>,
+    ) -> Self {
         let password_phc = if auth_required {
-            match env.admin_password.as_deref() {
+            match admin_password {
                 Some(pw) if !pw.is_empty() => match hash_password_argon2(pw) {
                     Ok(phc) => Some(phc),
                     Err(e) => {
@@ -445,36 +446,12 @@ impl HandshakeRateLimiter {
     }
 }
 
-static HANDSHAKE_RATE_LIMITER: OnceLock<Arc<HandshakeRateLimiter>> = OnceLock::new();
-
-pub fn get_handshake_rate_limiter() -> Arc<HandshakeRateLimiter> {
-    HANDSHAKE_RATE_LIMITER
-        .get_or_init(|| {
-            // 5 failed attempts per 60-second window per IP. Tuned to be
-            // forgiving for legit clients re-trying, hostile to scripted
-            // brute-force which needs >>5 attempts to be useful.
-            Arc::new(HandshakeRateLimiter::new(Duration::from_secs(60), 5))
-        })
-        .clone()
-}
-
-static AUTH_MANAGER: OnceLock<Arc<AuthManager>> = OnceLock::new();
-
-/// Initialize the AuthManager with database connection
-pub fn init_auth_manager(db_conn: Option<Arc<DbConnection>>) -> Arc<AuthManager> {
-    AUTH_MANAGER
-        .get_or_init(|| Arc::new(AuthManager::new(db_conn)))
-        .clone()
-}
-
 /// Initialize the admin user in the database if password protection is enabled
 ///
 /// This function checks if password protection is enabled via LINASTORE_AUTH_REQUIRED,
 /// and if so, creates an admin user using LINASTORE_ADMIN_USER and
 /// LINASTORE_ADMIN_PASSWORD. The admin user is only created if it doesn't already exist.
-pub async fn init_admin_user(db_conn: &Arc<DbConnection>) -> Result<()> {
-    let env_vars = EnvVar::get_instance();
-
+pub async fn init_admin_user(db_conn: &Arc<DbConnection>, env_vars: &EnvVar) -> Result<()> {
     // Check if password protection is enabled
     if !env_vars.auth_required {
         event!(Level::INFO, "Password protection disabled, skipping admin user initialization");
@@ -520,18 +497,12 @@ pub async fn init_admin_user(db_conn: &Arc<DbConnection>) -> Result<()> {
     Ok(())
 }
 
-/// Get the AuthManager instance
-pub fn get_auth_manager() -> Arc<AuthManager> {
-    AUTH_MANAGER
-        .get_or_init(|| Arc::new(AuthManager::new(None)))
-        .clone()
-}
-
 /// Periodically cleans up expired sessions
-pub async fn cleanup_expired_sessions() {
-    let auth_manager = get_auth_manager();
+pub async fn cleanup_expired_sessions(
+    auth_manager: Arc<AuthManager>,
+    shutdown_status: Arc<crate::shutdown::Shutdown>,
+) {
     let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600)); // Run every hour
-    let shutdown_status = crate::shutdown::Shutdown::get_instance();
 
     loop {
         tokio::select! {
@@ -672,20 +643,20 @@ mod tests {
 
     #[test]
     fn test_auth_manager_new() {
-        let auth_manager = AuthManager::new(None);
+        let auth_manager = AuthManager::new(None, false, None);
         assert!(!auth_manager.is_password_enabled());
     }
 
     #[test]
     fn test_auth_manager_is_password_enabled() {
         // Test without environment variable
-        let auth_manager = AuthManager::new(None);
+        let auth_manager = AuthManager::new(None, false, None);
         assert!(!auth_manager.is_password_enabled());
     }
 
     #[test]
     fn test_auth_manager_verify_password_no_password_set() {
-        let auth_manager = AuthManager::new(None);
+        let auth_manager = AuthManager::new(None, false, None);
         assert!(!auth_manager.verify_password("any_password"));
     }
 

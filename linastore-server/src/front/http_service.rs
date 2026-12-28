@@ -1,10 +1,10 @@
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path, sync::Arc, time::Duration};
 
 use crate::{
-    conveyer::{AdmissionError, ConveyQueue},
+    conveyer::AdmissionError,
     dtos::{Behavior, OrderRequest},
-    mapper,
-    shutdown::Shutdown,
+    mapper::{BucketMapper, DEFAULT_BUCKET},
+    state::AppState,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
@@ -46,18 +46,16 @@ fn get_mime_type(filename: &str) -> &'static str {
     }
 }
 
-async fn resolve_with_mapper(bucket: &str, key: &str) -> Result<String, Response<HttpBody>> {
-    match mapper::get_mapper() {
-        Some(m) => match m.resolve(bucket, key).await {
-            Ok(Some(internal)) => Ok(internal),
-            _ => Err(Response::builder()
-                .status(hyper::StatusCode::NOT_FOUND)
-                .body(boxed_full(Bytes::from("Not Found")))
-                .unwrap()),
-        },
-        None => Err(Response::builder()
-            .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
-            .body(boxed_full(Bytes::from("Mapper unavailable")))
+async fn resolve_with_mapper(
+    mapper: &BucketMapper,
+    bucket: &str,
+    key: &str,
+) -> Result<String, Response<HttpBody>> {
+    match mapper.resolve(bucket, key).await {
+        Ok(Some(internal)) => Ok(internal),
+        _ => Err(Response::builder()
+            .status(hyper::StatusCode::NOT_FOUND)
+            .body(boxed_full(Bytes::from("Not Found")))
             .unwrap()),
     }
 }
@@ -65,6 +63,7 @@ async fn resolve_with_mapper(bucket: &str, key: &str) -> Result<String, Response
 #[instrument(skip_all)]
 async fn handle_http(
     req: Request<hyper::body::Incoming>,
+    state: Arc<AppState>,
 ) -> Result<Response<HttpBody>, hyper::http::Error> {
     if req.method() != &Method::GET {
         return Ok(Response::builder()
@@ -84,13 +83,13 @@ async fn handle_http(
     let file_identifier: String = if path_vec.len() >= 2 {
         let bucket = path_vec[0];
         let key = path_vec[1..].join("/");
-        match resolve_with_mapper(bucket, &key).await {
+        match resolve_with_mapper(&state.mapper, bucket, &key).await {
             Ok(id) => id,
             Err(resp) => return Ok(resp),
         }
     } else if path_vec.len() == 1 {
         let key = path_vec[0];
-        match resolve_with_mapper(mapper::DEFAULT_BUCKET, key).await {
+        match resolve_with_mapper(&state.mapper, DEFAULT_BUCKET, key).await {
             Ok(id) => id,
             Err(resp) => return Ok(resp),
         }
@@ -102,7 +101,7 @@ async fn handle_http(
 
     let log_id = Uuid::new_v4().to_string();
 
-    let con_queue = ConveyQueue::get_instance();
+    let con_queue = &state.queue;
     // Hold the in-flight permit for the whole request; it is released when this
     // function returns (success, timeout, or disconnect).
     let _permit = match con_queue.acquire_permit().await {
@@ -171,7 +170,7 @@ async fn handle_http(
 }
 
 #[instrument(skip_all)]
-pub async fn run_http_server(addr: &str) {
+pub async fn run_http_server(addr: &str, state: Arc<AppState>) {
     event!(Level::INFO, "Self service starting");
 
     let listener = match super::net::bind_listener(addr) {
@@ -182,7 +181,8 @@ pub async fn run_http_server(addr: &str) {
         }
     };
 
-    let shutdown_status = Shutdown::get_instance();
+    let shutdown_status = Arc::clone(&state.front_shutdown);
+    let mut connections = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -200,18 +200,47 @@ pub async fn run_http_server(addr: &str) {
 
                 super::net::tune_stream(&stream);
                 let io = TokioIo::new(stream);
+                let conn_state = Arc::clone(&state);
+                let conn_shutdown = Arc::clone(&state.front_shutdown);
 
-                tokio::task::spawn(async move {
-                    if let Err(err) = http1::Builder::new()
+                connections.spawn(async move {
+                    let conn = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(super::net::HEADER_READ_TIMEOUT)
-                        .serve_connection(io, service_fn(handle_http))
-                        .await
-                    {
-                        event!(Level::ERROR, "Error serving connection: {:?}", err);
+                        .serve_connection(
+                            io,
+                            service_fn(move |req| {
+                                handle_http(req, Arc::clone(&conn_state))
+                            }),
+                        );
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        res = conn.as_mut() => {
+                            if let Err(err) = res {
+                                event!(Level::ERROR, "Error serving connection: {:?}", err);
+                            }
+                        }
+                        _ = conn_shutdown.wait() => {
+                            conn.as_mut().graceful_shutdown();
+                            if let Err(err) = conn.as_mut().await {
+                                event!(Level::ERROR, "Error serving connection: {:?}", err);
+                            }
+                        }
                     }
                 });
             }
+            Some(res) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = res {
+                    event!(Level::ERROR, "HTTP connection task failed: {:?}", err);
+                }
+            }
+        }
+    }
+
+    // Front drained: wait for in-flight requests/connections to finish.
+    while let Some(res) = connections.join_next().await {
+        if let Err(err) = res {
+            event!(Level::ERROR, "HTTP connection task failed: {:?}", err);
         }
     }
 }

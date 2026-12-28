@@ -1,11 +1,6 @@
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Notify;
-
-static SHUTDOWN: OnceLock<Arc<Shutdown>> = OnceLock::new();
 
 pub struct Shutdown {
     is_shutdown: AtomicBool,
@@ -13,15 +8,11 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
-    pub fn get_instance() -> Arc<Shutdown> {
-        SHUTDOWN
-            .get_or_init(|| {
-                Arc::new(Shutdown {
-                    is_shutdown: AtomicBool::new(false),
-                    notify: Notify::new(),
-                })
-            })
-            .clone()
+    pub fn new() -> Self {
+        Shutdown {
+            is_shutdown: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
     }
 
     /// Checks if shutdown has been triggered
